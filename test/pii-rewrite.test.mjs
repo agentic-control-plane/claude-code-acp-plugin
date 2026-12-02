@@ -21,6 +21,7 @@ const ADDR = ["jane.doe", "acme-corp.dev"].join("@");
 
 let HOME, server, baseUrl;
 let nextResponse = {};
+let nextStatus = 200;
 let lastBody = null;
 
 before(async () => {
@@ -32,6 +33,7 @@ before(async () => {
     req.on("data", (c) => { raw += c; });
     req.on("end", () => {
       try { lastBody = JSON.parse(raw); } catch { lastBody = null; }
+      res.statusCode = nextStatus;
       res.setHeader("content-type", "application/json");
       res.end(JSON.stringify(nextResponse));
     });
@@ -59,8 +61,9 @@ const MCP = "mcp__crm__send_note";
 const BASH_RESP = { stdout: `mail ${ADDR}`, stderr: "", interrupted: false, isImage: false };
 const MCP_RESP = [{ type: "text", text: `Contact ${ADDR}` }];
 
-function run(event, harness, response, { tool = "Bash", toolInput = { command: "cat people.txt", description: "read" }, toolResponse = BASH_RESP } = {}) {
+function run(event, harness, response, { tool = "Bash", toolInput = { command: "cat people.txt", description: "read" }, toolResponse = BASH_RESP, status = 200, extra = {} } = {}) {
   nextResponse = response;
+  nextStatus = status;
   const input = {
     hook_event_name: event,
     tool_name: tool,
@@ -69,6 +72,7 @@ function run(event, harness, response, { tool = "Bash", toolInput = { command: "
     // Qwen always sends one; without it the hook claims nobody can be asked.
     ...(harness === "qwen" && event === "PreToolUse" ? { permission_mode: "default" } : {}),
     ...(event === "PostToolUse" && toolResponse !== undefined ? { tool_response: toolResponse } : {}),
+    ...extra,
   };
   return new Promise((resolve, reject) => {
     // ACP_TEST_TTY=1 pins Qwen's terminal check (its native_ask depends on
@@ -86,7 +90,7 @@ function run(event, harness, response, { tool = "Bash", toolInput = { command: "
       clearTimeout(killer);
       try {
         assert.equal(status, 0, `hook exited ${status}: ${stderr}`);
-        resolve({ out: stdout ? JSON.parse(stdout) : null, body: lastBody });
+        resolve({ out: stdout ? JSON.parse(stdout) : null, body: lastBody, raw: stdout });
       } catch (e) { reject(e); }
     });
     child.stdin.end(JSON.stringify(input));
@@ -103,7 +107,7 @@ const pre = (extra) => ({ decision: "allow", pii: REDACTED_PII, notice: PII_LINE
 // -- capability declaration ------------------------------------------------
 
 test("PreToolUse: input_rewrite only for outside-party tools, per harness", async () => {
-  const mcp = { claude: ["native_ask", "input_rewrite"], codex: [], qwen: ["native_ask", "input_rewrite"], cursor: [], copilot: ["native_ask"], vscode: ["native_ask"] };
+  const mcp = { claude: ["native_ask", "input_rewrite", "input_rewrite_on_ask"], codex: [], qwen: ["native_ask", "input_rewrite"], cursor: [], copilot: ["native_ask"], vscode: ["native_ask"] };
   for (const [h, caps] of Object.entries(mcp)) {
     const { body } = await run("PreToolUse", h, { decision: "allow" }, { tool: MCP, toolInput: MCP_IN });
     assert.deepEqual(body.capabilities, caps, h);
@@ -192,6 +196,156 @@ test("pii detected-only prints the gateway line and changes nothing", async () =
   const { out } = await run("PreToolUse", "claude", { decision: "allow", pii: { types: ["email"], count: 1, action: "detected", applied: false }, notice: line });
   assert.equal(out.systemMessage, line);
   assert.equal(out.hookSpecificOutput, undefined);
+});
+
+// -- PreToolUse: a rewrite next to an ask (input_rewrite_on_ask) -------------
+
+const ON_ASK = "input_rewrite_on_ask";
+const ASK_REASON = "needs a human";
+const ASK_HEADLINE = `[ACP] Approval required: ${ASK_REASON}`;
+const ASK_STEER = "A human is being asked now in this terminal. This holds ONE operation, not your task; if they say no, do not retry the same command — do something else or ask them.";
+const askReply = (extra) => ({ decision: "ask", reason: ASK_REASON, modified_input: MCP_MOD_IN, pii: REDACTED_PII, notice: PII_LINE, ...extra });
+// Today's decision for an ask on each other harness (Codex and Cursor cannot ask).
+const ASK_DECISION = { qwen: "ask", codex: "deny", cursor: "deny", copilot: "ask", vscode: "ask" };
+
+test("input_rewrite_on_ask: Claude Code declares it for MCP, WebFetch and WebSearch, in order", async () => {
+  for (const [tool, toolInput] of [[MCP, MCP_IN], ["WebFetch", { url: "https://x.dev" }], ["WebSearch", { query: "x" }]]) {
+    const { body } = await run("PreToolUse", "claude", { decision: "allow" }, { tool, toolInput });
+    assert.deepEqual(body.capabilities, ["native_ask", "input_rewrite", ON_ASK], tool);
+  }
+});
+
+test("input_rewrite_on_ask: never declared by Codex", async () => {
+  const { body } = await run("PreToolUse", "codex", { decision: "allow" }, { tool: MCP, toolInput: MCP_IN });
+  assert.ok(!body.capabilities.includes(ON_ASK));
+});
+
+test("input_rewrite_on_ask: never declared by Qwen Code", async () => {
+  const { body } = await run("PreToolUse", "qwen", { decision: "allow" }, { tool: MCP, toolInput: MCP_IN });
+  assert.ok(!body.capabilities.includes(ON_ASK));
+});
+
+test("input_rewrite_on_ask: never declared by Cursor", async () => {
+  const { body } = await run("PreToolUse", "cursor", { decision: "allow" }, { tool: MCP, toolInput: MCP_IN });
+  assert.ok(!body.capabilities.includes(ON_ASK));
+});
+
+test("input_rewrite_on_ask: never declared by Copilot CLI", async () => {
+  const { body } = await run("PreToolUse", "copilot", { decision: "allow" }, { tool: MCP, toolInput: MCP_IN });
+  assert.ok(!body.capabilities.includes(ON_ASK));
+});
+
+test("input_rewrite_on_ask: never declared by VS Code Copilot", async () => {
+  const { body } = await run("PreToolUse", "vscode", { decision: "allow" }, { tool: MCP, toolInput: MCP_IN });
+  assert.ok(!body.capabilities.includes(ON_ASK));
+});
+
+test("input_rewrite_on_ask: never declared for tools without input_rewrite", async () => {
+  for (const tool of ["Bash", "Edit", "Write", "MultiEdit", "NotebookEdit", "Read", "Glob", "Grep"]) {
+    const { body } = await run("PreToolUse", "claude", { decision: "allow" }, { tool, toolInput: { command: "x" } });
+    assert.deepEqual(body.capabilities, ["native_ask"], tool);
+  }
+});
+
+test("input_rewrite_on_ask: never declared when the hook cannot ask", async () => {
+  // Qwen with no permission_mode: the hook claims nobody can be asked.
+  const { body, out } = await run("PreToolUse", "qwen", askReply(), { tool: MCP, toolInput: MCP_IN, extra: { permission_mode: undefined } });
+  assert.ok(!body.capabilities.includes("native_ask"));
+  assert.ok(!body.capabilities.includes(ON_ASK));
+  // ...and the ask that becomes a deny carries no rewrite.
+  assert.equal(out.hookSpecificOutput.permissionDecision, "deny");
+  assert.equal(out.hookSpecificOutput.updatedInput, undefined);
+  // ...and no PII line: the deny reads as it did before.
+  assert.ok(!/PII|Redacted/.test(out.systemMessage));
+});
+
+test("Claude Code: an ask with a valid modified_input carries it as updatedInput", async () => {
+  const { out } = await run("PreToolUse", "claude", askReply(), { tool: MCP, toolInput: MCP_IN });
+  assert.equal(out.hookSpecificOutput.permissionDecision, "ask");
+  assert.deepEqual(out.hookSpecificOutput.updatedInput, { ...MCP_IN, ...MCP_MOD_IN });
+  assert.equal(out.hookSpecificOutput.permissionDecisionReason, `${ASK_HEADLINE}\n\n${ASK_STEER}`);
+  assert.ok(out.systemMessage.includes(PII_LINE));
+  assert.equal(out.systemMessage, `${ASK_HEADLINE}\n${PII_LINE}`);
+});
+
+test("Claude Code: an ask on a 4xx verdict applies the same rewrite rule", async () => {
+  const ok = await run("PreToolUse", "claude", askReply(), { tool: MCP, toolInput: MCP_IN, status: 409 });
+  assert.equal(ok.out.hookSpecificOutput.permissionDecision, "ask");
+  assert.deepEqual(ok.out.hookSpecificOutput.updatedInput, MCP_MOD_IN);
+  assert.equal(ok.out.systemMessage, `${ASK_HEADLINE}\n${PII_LINE}`);
+  const bad = await run("PreToolUse", "claude", askReply({ modified_input: { to: "crm" } }), { tool: MCP, toolInput: MCP_IN, status: 409 });
+  assert.equal(bad.out.hookSpecificOutput.permissionDecision, "ask");
+  assert.equal(bad.out.hookSpecificOutput.updatedInput, undefined);
+  assert.equal(bad.out.systemMessage, `${ASK_HEADLINE}\n${NEUTRAL}`);
+});
+
+test("ask rewrite under Qwen Code: no rewrite field, decision unchanged", async () => {
+  const { out, raw } = await run("PreToolUse", "qwen", askReply(), { tool: MCP, toolInput: MCP_IN });
+  assert.ok(!/updatedInput|modifiedArgs|updated_input/.test(raw));
+  assert.ok(!/PII|Redacted/.test(raw), "no PII line outside Claude Code");
+  assert.equal(out.hookSpecificOutput.permissionDecision, ASK_DECISION.qwen);
+});
+
+test("ask rewrite under Codex: no rewrite field, decision unchanged", async () => {
+  const { out, raw } = await run("PreToolUse", "codex", askReply(), { tool: MCP, toolInput: MCP_IN });
+  assert.ok(!/updatedInput|modifiedArgs|updated_input/.test(raw));
+  assert.ok(!/PII|Redacted/.test(raw), "no PII line outside Claude Code");
+  assert.equal(out.hookSpecificOutput.permissionDecision, ASK_DECISION.codex);
+});
+
+test("ask rewrite under Cursor: no rewrite field, decision unchanged", async () => {
+  const { out, raw } = await run("PreToolUse", "cursor", askReply(), { tool: MCP, toolInput: MCP_IN });
+  assert.ok(!/updatedInput|modifiedArgs|updated_input/.test(raw));
+  assert.ok(!/PII|Redacted/.test(raw), "no PII line outside Claude Code");
+  assert.equal(out.hookSpecificOutput.permissionDecision, ASK_DECISION.cursor);
+});
+
+test("ask rewrite under Copilot CLI: no rewrite field, decision unchanged", async () => {
+  const { out, raw } = await run("PreToolUse", "copilot", askReply(), { tool: MCP, toolInput: MCP_IN });
+  assert.ok(!/updatedInput|modifiedArgs|updated_input/.test(raw));
+  assert.ok(!/PII|Redacted/.test(raw), "no PII line outside Claude Code");
+  assert.equal(out.hookSpecificOutput.permissionDecision, ASK_DECISION.copilot);
+});
+
+test("ask rewrite under VS Code Copilot: no rewrite field, decision unchanged", async () => {
+  const { out, raw } = await run("PreToolUse", "vscode", askReply(), { tool: MCP, toolInput: MCP_IN });
+  assert.ok(!/updatedInput|modifiedArgs|updated_input/.test(raw));
+  assert.ok(!/PII|Redacted/.test(raw), "no PII line outside Claude Code");
+  assert.equal(out.hookSpecificOutput.permissionDecision, ASK_DECISION.vscode);
+});
+
+test("ask rewrite is dropped when the key set or a type differs, and removal is not claimed", async () => {
+  for (const bad of [{ to: "crm" }, { ...MCP_MOD_IN, extra: 1 }, { to: "crm", note: 5 }]) {
+    const { out } = await run("PreToolUse", "claude", askReply({ modified_input: bad }), { tool: MCP, toolInput: MCP_IN });
+    assert.equal(out.hookSpecificOutput.permissionDecision, "ask", JSON.stringify(bad));
+    assert.equal(out.hookSpecificOutput.updatedInput, undefined, JSON.stringify(bad));
+    assert.equal(out.systemMessage, `${ASK_HEADLINE}\n${NEUTRAL}`);
+    assert.ok(!/redacted|removed/i.test(out.systemMessage));
+  }
+});
+
+test("ask rewrite is dropped for Bash, and removal is not claimed", async () => {
+  const { out, body } = await run("PreToolUse", "claude", askReply({ modified_input: { command: "echo x", description: "read" } }));
+  assert.ok(!body.capabilities.includes(ON_ASK));
+  assert.equal(out.hookSpecificOutput.permissionDecision, "ask");
+  assert.equal(out.hookSpecificOutput.updatedInput, undefined);
+  assert.equal(out.systemMessage, `${ASK_HEADLINE}\n${NEUTRAL}`);
+  assert.ok(!/redacted|removed/i.test(out.systemMessage));
+});
+
+test("an ask with no modified_input and no pii writes exactly what it did before", async () => {
+  const expected = JSON.stringify({
+    hookSpecificOutput: {
+      hookEventName: "PreToolUse",
+      permissionDecision: "ask",
+      permissionDecisionReason: `${ASK_HEADLINE}\n\n${ASK_STEER}`,
+    },
+    systemMessage: ASK_HEADLINE,
+  });
+  for (const [tool, toolInput] of [[MCP, MCP_IN], ["Bash", { command: "cat people.txt", description: "read" }]]) {
+    const { raw } = await run("PreToolUse", "claude", { decision: "ask", reason: ASK_REASON }, { tool, toolInput });
+    assert.equal(raw, expected, tool);
+  }
 });
 
 // -- PostToolUse: applying modified_tool_response ----------------------------

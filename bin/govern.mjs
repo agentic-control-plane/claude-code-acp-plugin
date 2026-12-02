@@ -126,7 +126,7 @@ const ACP_GOVERN = ACP_DEV_BASE ?? resolveAcpBase(
 // hook is also installed standalone (~/.acp/govern.mjs) with no plugin.json
 // beside it. Agreement with plugin.json / marketplace.json is enforced by
 // scripts/validate-manifest.mjs and test/plugin-version.test.mjs.
-const PLUGIN_VERSION = "0.34.0";
+const PLUGIN_VERSION = "0.35.0";
 
 // Console base for user-facing deep links (session receipt, #606; enrolment
 // hint). Validated like the gateway bases: a poisoned value would otherwise
@@ -481,6 +481,9 @@ function stripControl(v) {
 //   Copilot CLI   in: modifiedArgs                        out: modifiedResult (text)
 //   Codex         none (its parser rejects updatedInput; see HARNESS note)
 //   Cursor, VS Code Copilot, others: none
+// Claude Code also takes updatedInput next to an "ask" (input_rewrite_on_ask,
+// see askRewriteCapable), so the person approves the input that will run.
+// No other harness declares it; an ask that becomes a deny carries none.
 // Copilot's rewrite fields (modifiedArgs / modifiedResult) are unverified by a
 // real run, and Copilot CLI has ignored updatedInput before. The apply code
 // below stays, but nothing declares the capability until this flips.
@@ -534,6 +537,13 @@ function rewriteCapabilities(toolName, toolResponse, phase = "pre") {
   return caps;
 }
 
+// input_rewrite_on_ask: Claude Code only, only where input_rewrite is
+// declared, and only when this call can really be asked (an ask turned into
+// a deny carries no rewrite).
+function askRewriteCapable(toolName, canAsk) {
+  return canAsk === true && rewriteHarness() === "claude" && rewriteCapabilities(toolName).includes("input_rewrite");
+}
+
 // Deep structural match: same keys, same types, array lengths equal,
 // recursing into objects and array elements. Claude Code silently ignores an
 // updatedToolOutput that does not match the tool's output schema, so a
@@ -566,6 +576,7 @@ function pickInputRewrite(data, toolName, toolInput) {
 // Harness-shaped PreToolUse output carrying `mod`. Deliberately NO
 // permissionDecision: a PII rewrite must not skip the harness's own ask
 // rules or default-mode prompts (only the vendor-token path says "allow").
+// The ask path writes its own updatedInput next to its own "ask".
 function inputRewriteOutput(mod) {
   if (rewriteHarness() === "copilot") return { modifiedArgs: mod };
   return { hookSpecificOutput: { hookEventName: "PreToolUse", updatedInput: mod } };
@@ -1524,7 +1535,13 @@ async function handlePreToolUse() {
     // when its attended claim for this call is true.
     // input_rewrite: this harness applies a rewritten tool_input (see
     // rewriteCapabilities); declared per harness and per call.
-    capabilities: [...(canAsk ? ["native_ask"] : []), ...rewriteCapabilities(input.tool_name)],
+    // input_rewrite_on_ask: it also applies one next to an ask
+    // (askRewriteCapable).
+    capabilities: [
+      ...(canAsk ? ["native_ask"] : []),
+      ...rewriteCapabilities(input.tool_name),
+      ...(askRewriteCapable(input.tool_name, canAsk) ? ["input_rewrite_on_ask"] : []),
+    ],
     // Explicit attended claim (gateway parseAttended, harnessAsk.ts). Claude
     // Code: omitted when the payload carries no permission_mode. Qwen Code:
     // always sent, false unless qwenAttended says a human can be asked.
@@ -1771,13 +1788,29 @@ async function handlePreToolUse() {
     const headline = /^(?:ACP \(Agentic Control Plane\)|\[ACP\])/.test(reason)
       ? reason
       : `[ACP] Approval required: ${reason}`;
+    // PII rewrite on ask (Claude Code only, see askRewriteCapable): the
+    // person approves the redacted input that will really run. Same
+    // validation as the allow path; a rewrite that fails it is dropped and
+    // the ask goes out unchanged. A deny never carries one.
+    // The PII line is added only to a real ask under Claude Code whose verdict
+    // carries `pii`: an ask without one, every other harness and an ask
+    // turned into a deny write exactly what they did before.
+    let mod = null;
+    let line = null;
+    try {
+      if (decision === "ask" && verdict?.modified_input !== undefined && askRewriteCapable(input.tool_name, canAsk)) {
+        mod = pickInputRewrite(verdict, input.tool_name, input.tool_input);
+      }
+      if (decision === "ask" && rewriteHarness() === "claude" && verdict?.pii) line = piiLine(verdict, mod !== null);
+    } catch { /* never an outage deny */ }
     process.stdout.write(JSON.stringify({
       hookSpecificOutput: {
         hookEventName: "PreToolUse",
         permissionDecision: decision,
         permissionDecisionReason: `${headline}\n\n${steer}`,
+        ...(mod ? { updatedInput: mod } : {}),
       },
-      systemMessage: [recoveryLine, headline].filter(Boolean).join("\n"),
+      systemMessage: [recoveryLine, headline, line].filter(Boolean).join("\n"),
     }));
     process.exit(0);
   }
