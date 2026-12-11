@@ -152,6 +152,10 @@ rm -rf ~/.acp
 claude plugin disable agentic-control-plane
 ```
 
+## Proxies and company certificates
+
+If your network sends HTTPS through a proxy, ACP uses it. It reads `HTTPS_PROXY` (and `NO_PROXY`) first, then the proxy the installer saved in `~/.acp/network.json`. If your company inspects HTTPS with its own certificate, set `NODE_EXTRA_CA_CERTS` to that certificate file, or let the installer save it. With none of these set, nothing changes.
+
 ## Support
 
 - Site: https://agenticcontrolplane.com
