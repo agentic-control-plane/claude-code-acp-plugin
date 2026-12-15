@@ -130,17 +130,25 @@ test("c. PostToolUse reports the output through the proxy", needsTls, async () =
   });
 });
 
-test("d. a proxy that refuses with 407 is named in the deny, without the key", needsTls, async () => {
+test("d. a proxy that refuses with 407, and no direct route: both are named in the deny, without the key", needsTls, async () => {
   await withStubs(undefined, proxyAndCa, async ({ gateway, proxy, home }) => {
     proxy.status = 407;
-    const r = await runHook(home, gateway.base, PRE);
+    const r = await runHook(home, "https://127.0.0.1:1", PRE);
     assert.equal(r.decision, "deny");
-    assert.ok(r.message.includes("proxy 127.0.0.1:"), r.message);
-    assert.ok(r.message.includes("HTTP 407"), r.message);
-    assert.ok(r.message.includes(`Gateway unreachable (proxy 127.0.0.1:${proxy.port} refused the connection (HTTP 407))`), r.message);
+    assert.ok(r.message.includes(`Gateway unreachable (proxy 127.0.0.1:${proxy.port} refused the connection (HTTP 407); direct connection also failed`), r.message);
     assert.ok(!r.out.includes(TOKEN), "the key is never in the hook's output");
     assert.ok(!r.err.includes(TOKEN), "the key is never on stderr");
     assert.equal(gateway.seen.length, 0, "nothing reached the gateway");
+  });
+});
+
+test("d2. a proxy that refuses with 407: the policy check goes direct and is allowed", needsTls, async () => {
+  await withStubs(undefined, proxyAndCa, async ({ gateway, proxy, home }) => {
+    proxy.status = 407;
+    const r = await runHook(home, gateway.base, PRE);
+    assert.equal(r.decision, "allow");
+    assert.ok(proxy.connects.length >= 1, "the proxy was asked first");
+    assert.equal(toolUse(gateway).length, 1, "the check arrived directly");
   });
 });
 

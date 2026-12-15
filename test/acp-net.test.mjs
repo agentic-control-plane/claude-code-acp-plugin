@@ -7,6 +7,7 @@ import assert from "node:assert/strict";
 import { readFileSync, mkdtempSync, writeFileSync, symlinkSync, rmSync } from "node:fs";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
+import net from "node:net";
 import { fileURLToPath } from "node:url";
 import { parseProxy, noProxyMatch, readNetworkFile, resolveNetwork, routeFor, tunnelFetch, acpFetch } from "../lib/acp-net.mjs";
 import { CERT, NO_CERT_REASON, startTlsGateway, startConnectProxy } from "./_net-stubs.mjs";
@@ -108,20 +109,33 @@ test("3. NO_PROXY skips the proxy and still trusts caFile", needsTls, async () =
   });
 });
 
-test("4. a proxy refusal is reported by host:port and nothing else is tried", needsTls, async () => {
+test("4. a proxy refusal falls back to a direct connection", needsTls, async () => {
   await withStubs(undefined, async (gateway, proxy) => {
     proxy.status = 407;
     const dir = netDir({ proxy: proxy.url, caFile: CERT });
+    const res = await acpFetch(`${gateway.base}/govern/tool-use`, makeInit(), { env: {}, dir });
+    assert.equal(res.status, 200);
+    assert.equal(proxy.connects.length, 1, "the proxy was asked once");
+    assert.equal(gateway.seen.length, 1, "the request arrived directly");
+  });
+});
+
+test("4b. a proxy refusal with no direct route names the proxy by host:port, and both failures", needsTls, async () => {
+  const proxy = await startConnectProxy();
+  try {
+    proxy.status = 403;
+    const dir = netDir({ proxy: proxy.url, caFile: CERT });
     await assert.rejects(
-      acpFetch(`${gateway.base}/govern/tool-use`, makeInit(), { env: {}, dir }),
+      acpFetch("https://127.0.0.1:1/govern/tool-use", makeInit(), { env: {}, dir }),
       (err) => {
-        assert.match(err.message, /proxy 127\.0\.0\.1:\d+ refused the connection \(HTTP 407\)/);
+        assert.match(err.message, /proxy 127\.0\.0\.1:\d+ refused the connection \(HTTP 403\); direct connection also failed/);
         assert.doesNotMatch(err.message, /gsk_test/);
         return true;
       });
     assert.equal(proxy.connects.length, 1);
-    assert.equal(gateway.seen.length, 0, "the gateway saw nothing");
-  });
+  } finally {
+    proxy.close();
+  }
 });
 
 test("5. an unreachable proxy falls back to a direct connection", needsTls, async () => {
@@ -131,6 +145,44 @@ test("5. an unreachable proxy falls back to a direct connection", needsTls, asyn
     assert.equal(res.status, 200);
     assert.equal(gateway.seen.length, 1);
   });
+});
+
+test("5b. a proxy that accepts the connection and never answers falls back after the wait", needsTls, async () => {
+  const sockets = [];
+  const silent = net.createServer((s) => { sockets.push(s); s.on("error", () => {}); });
+  await new Promise((resolve) => silent.listen(0, "127.0.0.1", resolve));
+  try {
+    await withStubs(undefined, async (gateway) => {
+      const dir = netDir({ proxy: `http://127.0.0.1:${silent.address().port}`, caFile: CERT });
+      const started = Date.now();
+      const res = await acpFetch(`${gateway.base}/govern/tool-use`, makeInit(), { env: {}, dir });
+      assert.equal(res.status, 200);
+      assert.equal(gateway.seen.length, 1);
+      assert.equal(sockets.length, 1, "the proxy was dialled");
+      assert.ok(Date.now() - started >= 900, "the wait for the proxy ran before the fallback");
+    });
+  } finally {
+    for (const s of sockets) s.destroy();
+    silent.close();
+  }
+});
+
+test("5c. an unreachable proxy and no caFile: the fallback is the platform fetch with the caller's own arguments", async () => {
+  const realFetch = globalThis.fetch;
+  const calls = [];
+  const answer = new Response("{}", { status: 200 });
+  globalThis.fetch = (...args) => { calls.push(args); return Promise.resolve(answer); };
+  try {
+    const url = "https://govern.agenticcontrolplane.com/govern/tool-use";
+    const init = makeInit();
+    const res = await acpFetch(url, init, { env: { HTTPS_PROXY: "http://127.0.0.1:1" }, dir: tempDir() });
+    assert.equal(calls.length, 1);
+    assert.equal(calls[0][0], url);
+    assert.equal(calls[0][1], init);
+    assert.equal(res, answer);
+  } finally {
+    globalThis.fetch = realFetch;
+  }
 });
 
 test("6. an aborted request rejects with name AbortError", needsTls, async () => {

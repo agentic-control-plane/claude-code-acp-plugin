@@ -245,7 +245,9 @@ function netProxyConnect(http, route, signal) {
     req.once("connect", (res, socket, head) => {
       if (res.statusCode < 200 || res.statusCode > 299) {
         socket.destroy();
-        finish(reject, new Error(`proxy ${route.proxy.label} refused the connection (HTTP ${res.statusCode})`));
+        const e = new Error(`proxy ${route.proxy.label} refused the connection (HTTP ${res.statusCode})`);
+        e.proxyRefused = true;
+        finish(reject, e);
         return;
       }
       if (head && head.length) socket.unshift(head);
@@ -348,9 +350,10 @@ async function tunnelFetch(url, init = {}, route) {
     try {
       rawSocket = await netProxyConnect(http, route, signal);
     } catch (err) {
-      // The proxy answered with a refusal, or the caller gave up: report that.
-      // The proxy could not be reached at all: go direct (off the office network).
-      if (!err?.proxyUnreachable) throw err;
+      // The caller gave up: report that. The proxy could not be reached (off
+      // the office network) or refused the tunnel (it does not carry this
+      // host): go direct. If that fails too, the error names both.
+      if (!err?.proxyUnreachable && !err?.proxyRefused) throw err;
       proxyNote = err.message;
       if (!route.caFile) {
         try { return await fetch(url, init); }
