@@ -2495,9 +2495,12 @@ async function handleSessionStart() {
         grants_present: grantsHash !== null,
         ...(grantsHash ? { grants_hash: grantsHash } : {}),
         harness: HARNESS,
-        // Whether this session's model calls go through the ACP proxy; the
-        // gateway words its own "not priced" line from it.
-        proxied: modelCallsGoThroughProxy(),
+        // Whether this session was started in proxy mode; the gateway words
+        // its own "model calls are not going through ACP" line from it. The
+        // launcher check, not the base-URL check alone: Codex's launcher
+        // routes through its provider config and sets no base-URL variable,
+        // and a proxied session must never be told to switch.
+        proxied: launchedViaLauncher(),
       }),
       signal: controller.signal,
     });
@@ -2520,7 +2523,7 @@ async function handleSessionStart() {
     // notice stays quiet. An older gateway sends no such line and the hook's
     // notice remains the fallback. Never allowed to affect session start.
     try {
-      if (offer && !modelCallsGoThroughProxy() && /\b[a-z][a-z0-9]*(?:-[a-z0-9]+)*-acp\b/.test(offer)) {
+      if (offer && !launchedViaLauncher() && /\b[a-z][a-z0-9]*(?:-[a-z0-9]+)*-acp\b/.test(offer)) {
         claimUnpricedMarker(input.session_id);
       }
     } catch { /* fall back to the hook's own notice */ }

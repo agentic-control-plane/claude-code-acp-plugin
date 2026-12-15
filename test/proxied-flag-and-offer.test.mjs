@@ -100,6 +100,11 @@ test("attest body carries proxied:false on a plain launch and proxied:true behin
   reset();
   await start("p-2", { env: { ANTHROPIC_BASE_URL: "https://api.agenticcontrolplane.com/proxy" } });
   assert.equal(attestBodies[0].proxied, true);
+  // The Codex launcher routes through its provider config: no base-URL
+  // variable, only the key the launcher exports. Still proxy mode.
+  attestBodies.length = 0;
+  await start("p-2b", { env: { ACP_KEY: "test-key" } });
+  assert.equal(attestBodies[0].proxied, true);
 });
 
 test("the gateway's offer is printed once at session start", async () => {
