@@ -126,7 +126,7 @@ const ACP_GOVERN = ACP_DEV_BASE ?? resolveAcpBase(
 // hook is also installed standalone (~/.acp/govern.mjs) with no plugin.json
 // beside it. Agreement with plugin.json / marketplace.json is enforced by
 // scripts/validate-manifest.mjs and test/plugin-version.test.mjs.
-const PLUGIN_VERSION = "0.34.0";
+const PLUGIN_VERSION = "0.34.1";
 
 // Console base for user-facing deep links (session receipt, #606; enrolment
 // hint). Validated like the gateway bases: a poisoned value would otherwise
@@ -725,20 +725,18 @@ function launchedViaLauncher() {
   // proxy) is priced too; do not tell those users to switch.
   return /agenticcontrolplane\.com/.test(`${process.env.ANTHROPIC_BASE_URL || ""} ${process.env.OPENAI_BASE_URL || ""}`);
 }
-// Returns the notice text the FIRST time it is called for this session, null
-// every time after — including from a parallel hook process for the same
-// session: the marker is created with an exclusive flag, so exactly one
-// caller wins. No session id → no marker → no notice (bias to silence).
-function claimUnpricedNotice() {
+// Creates this session's unpriced-notice marker exclusively. True only for
+// the one caller that created it; false when it already exists, there is no
+// session id, or anything fails (bias to silence). Both the hook's own
+// notice and the gateway-line suppression at session start use it, so
+// "already told" is one file either way.
+function claimUnpricedMarker(sessionId) {
   try {
-    if (launchedViaLauncher()) return null;
-    const pair = LAUNCHER_BY_CLIENT[ACP_CLIENT];
-    if (!pair) return null;
-    const id = String(input?.session_id ?? "").replace(/[^A-Za-z0-9._-]/g, "_").slice(0, 120);
-    if (!id) return null;
+    const id = String(sessionId ?? "").replace(/[^A-Za-z0-9._-]/g, "_").slice(0, 120);
+    if (!id) return false;
     mkdirSync(NOTICE_DIR, { recursive: true });
     try { writeFileSync(join(NOTICE_DIR, `unpriced-${id}`), new Date().toISOString(), { flag: "wx" }); }
-    catch { return null; }
+    catch { return false; }
     // Prune so the directory cannot grow without bound: drop markers past
     // the TTL, and never keep more than NOTICE_MAX_FILES (newest win).
     try {
@@ -750,6 +748,19 @@ function claimUnpricedNotice() {
       }).sort((a, b) => b.m - a.m);
       files.forEach((x, i) => { if (x.m < cutoff || i >= NOTICE_MAX_FILES) { try { unlinkSync(x.f); } catch { /* raced */ } } });
     } catch { /* pruning is opportunistic */ }
+    return true;
+  } catch { return false; }
+}
+// Returns the notice text the FIRST time it is called for this session, null
+// every time after — including from a parallel hook process for the same
+// session: the marker is created with an exclusive flag, so exactly one
+// caller wins. No session id → no marker → no notice (bias to silence).
+function claimUnpricedNotice() {
+  try {
+    if (launchedViaLauncher()) return null;
+    const pair = LAUNCHER_BY_CLIENT[ACP_CLIENT];
+    if (!pair) return null;
+    if (!claimUnpricedMarker(input?.session_id)) return null;
     const [bin, launcher] = pair;
     // A marketplace-only install (`claude plugin install`) has this hook but
     // no launcher yet: point at the installer, not at a path that is absent.
@@ -2484,6 +2495,12 @@ async function handleSessionStart() {
         grants_present: grantsHash !== null,
         ...(grantsHash ? { grants_hash: grantsHash } : {}),
         harness: HARNESS,
+        // Whether this session was started in proxy mode; the gateway words
+        // its own "model calls are not going through ACP" line from it. The
+        // launcher check, not the base-URL check alone: Codex's launcher
+        // routes through its provider config and sets no base-URL variable,
+        // and a proxied session must never be told to switch.
+        proxied: launchedViaLauncher(),
       }),
       signal: controller.signal,
     });
@@ -2500,6 +2517,16 @@ async function handleSessionStart() {
     // on. Human channel only — it names a command for the HUMAN to type.
     // The gateway sends it at most once per day per workspace.
     offer = data && typeof data.offer === "string" && data.offer.trim() ? data.offer.trim() : null;
+    // A gateway that answered a proxied:false session with a line naming a
+    // launcher (`<harness>-acp`) has already told the user model calls are
+    // not going through ACP: mark the session so the hook's own unpriced
+    // notice stays quiet. An older gateway sends no such line and the hook's
+    // notice remains the fallback. Never allowed to affect session start.
+    try {
+      if (offer && !launchedViaLauncher() && /\b[a-z][a-z0-9]*(?:-[a-z0-9]+)*-acp\b/.test(offer)) {
+        claimUnpricedMarker(input.session_id);
+      }
+    } catch { /* fall back to the hook's own notice */ }
     // Stale-hook line: headers first, then the attest body's
     // latestVersion / minGoodVersion. Appended to the upgrade notice when
     // both are present, never replacing it.
