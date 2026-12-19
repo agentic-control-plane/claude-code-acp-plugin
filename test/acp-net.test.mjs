@@ -329,7 +329,7 @@ test("routeFor: only https URLs are routed, and only when something is configure
   assert.equal(routeFor("https://govern.agenticcontrolplane.com/x", { ...net, proxy: null }), null);
   assert.equal(routeFor("https://govern.agenticcontrolplane.com/x", { ...net, noProxy: "agenticcontrolplane.com" }), null);
   assert.deepEqual(routeFor("https://govern.agenticcontrolplane.com/govern/tool-use?a=1", net), {
-    proxy, caFile: null, extraCaFile: null, host: "govern.agenticcontrolplane.com", port: 443, path: "/govern/tool-use?a=1",
+    proxy, caFile: null, extraCaFile: null, host: "govern.agenticcontrolplane.com", port: 443, path: "/govern/tool-use?a=1", dir: null,
   });
   // An https:// or socks proxy URL reads as "no proxy".
   const dir = tempDir();

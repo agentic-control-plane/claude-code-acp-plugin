@@ -152,6 +152,39 @@ test("d2. a proxy that refuses with 407: the policy check goes direct and is all
   });
 });
 
+test("d3. proxy refused, and ACP rejects the key on the direct attempt: the key-rejected outcome", needsTls, async () => {
+  await withStubs(() => ({ status: 401, json: { ok: false, reason: "unauthenticated" } }), proxyAndCa, async ({ gateway, proxy, home }) => {
+    proxy.status = 407;
+    const r = await runHook(home, gateway.base, PRE);
+    assert.equal(r.decision, "deny");
+    assert.match(r.message, /Key rejected \(HTTP 401\)/);
+    assert.equal(toolUse(gateway).length, 1, "the check arrived directly");
+  });
+});
+
+for (const status of [401, 403]) {
+  test(`d4. proxy refused, and a ${status} block page on the direct attempt: the unreachable outcome, not a rejected key`, needsTls, async () => {
+    await withStubs(() => ({ status, raw: "<html>Blocked by your network administrator</html>", type: "text/html" }), proxyAndCa, async ({ gateway, proxy, home }) => {
+      proxy.status = 407;
+      const r = await runHook(home, gateway.base, PRE);
+      assert.equal(r.decision, "deny");
+      assert.match(r.message, /unreachable/i);
+      assert.match(r.message, new RegExp(`direct connection got HTTP ${status} that is not from ACP`));
+      assert.doesNotMatch(r.message, /Key rejected/);
+      assert.ok(!r.out.includes(TOKEN), "the key is never in the hook's output");
+    });
+  });
+}
+
+test("d5. through a working proxy, a bodyless 401 is still the key-rejected outcome", needsTls, async () => {
+  await withStubs(() => ({ status: 401, raw: "", type: "text/plain" }), proxyAndCa, async ({ gateway, proxy, home }) => {
+    const r = await runHook(home, gateway.base, PRE);
+    assert.equal(r.decision, "deny");
+    assert.match(r.message, /Key rejected \(HTTP 401\)/);
+    assert.ok(proxy.connects.length >= 1, "the check went through the proxy");
+  });
+});
+
 test("e. caFile only: allowed over a direct connection", needsTls, async () => {
   await withStubs(undefined, () => ({ proxy: null, caFile: CERT }), async ({ gateway, proxy, home }) => {
     const r = await runHook(home, gateway.base, PRE);
