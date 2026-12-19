@@ -4,7 +4,7 @@
 
 import { test, after } from "node:test";
 import assert from "node:assert/strict";
-import { existsSync, mkdtempSync, rmSync, statSync, writeFileSync } from "node:fs";
+import { existsSync, linkSync, mkdtempSync, readFileSync, readdirSync, rmSync, statSync, writeFileSync } from "node:fs";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
 import net from "node:net";
@@ -222,6 +222,41 @@ for (const status of [401, 403]) {
         assert.doesNotMatch(err.message, /gsk_test/);
         return true;
       });
+      assert.equal(existsSync(join(dir, SKIP_FILE)), false, "no skip");
+    });
+  });
+}
+
+test("w14. a hard link planted at proxy-skip.json is replaced, and the file it points to is left intact", needsTls, async () => {
+  await withStubs(undefined, async ({ gateway, proxy }) => {
+    proxy.status = 502;
+    const dir = netDir({ proxy: proxy.url, caFile: CERT });
+    const victim = join(dir, "victim.txt");
+    writeFileSync(victim, "keep me");
+    linkSync(victim, join(dir, SKIP_FILE));
+    const { res } = await call(`${gateway.base}/govern/tool-use`, dir, { now: T0 });
+    assert.equal(res.status, 200);
+    assert.equal(readFileSync(victim, "utf8"), "keep me");
+    assert.match(readFileSync(join(dir, SKIP_FILE), "utf8"), /"until"/, "the skip was recorded in a new file");
+    assert.deepEqual(readdirSync(dir).filter((f) => f.endsWith(".tmp")), [], "no temp file left behind");
+    await call(`${gateway.base}/govern/tool-use`, dir, { now: T0 + 1000 });
+    assert.equal(proxy.connects.length, 1, "the skip is in force");
+  });
+});
+
+for (const chunked of [false, true]) {
+  test(`w15. an error body over 64 KB is not ACP's${chunked ? " (chunked, no length)" : ""}, and the caller still gets all of it`, needsTls, async () => {
+    const big = JSON.stringify({ ok: false, reason: "unauthenticated", pad: "a".repeat(70 * 1024) });
+    let status = 401;
+    const headers = chunked ? { "transfer-encoding": "chunked" } : {};
+    await withStubs(() => ({ status, raw: big, headers }), async ({ gateway, proxy }) => {
+      proxy.status = 502;
+      const dir = netDir({ proxy: proxy.url, caFile: CERT });
+      await assert.rejects(call(`${gateway.base}/govern/tool-use`, dir, { now: T0 }), /direct connection got HTTP 401 that is not from ACP/);
+      status = 503;
+      const { res } = await call(`${gateway.base}/govern/tool-use`, dir, { now: T0 + 1000 });
+      assert.equal(res.status, 503);
+      assert.equal(await res.text(), big, "the whole body");
       assert.equal(existsSync(join(dir, SKIP_FILE)), false, "no skip");
     });
   });

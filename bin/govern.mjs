@@ -47,7 +47,7 @@
 // always fails open on token-request errors and surfaces a stderr warning;
 // future versions will respect the server's `scopedTokensFailMode` policy.
 
-import { readFileSync, appendFileSync, existsSync, mkdirSync, writeFileSync, unlinkSync, readdirSync, statSync, lstatSync, openSync, readSync, closeSync, chmodSync, fstatSync, writeSync, fchmodSync, constants } from "fs";
+import { readFileSync, appendFileSync, existsSync, mkdirSync, writeFileSync, unlinkSync, readdirSync, statSync, lstatSync, openSync, readSync, closeSync, chmodSync, fstatSync, writeSync, fchmodSync, renameSync, constants } from "fs";
 import { homedir } from "os";
 import { join, isAbsolute } from "path";
 import { createHash } from "crypto";
@@ -293,20 +293,28 @@ function netSkipActive(dir, label, now) {
   }
 }
 
-// Records the skip, owner-only. Best-effort: a failure leaves no skip. Never throws.
+// Records the skip, owner-only. Written to a new temp file in the same
+// directory (O_EXCL, so nothing planted there is opened) and renamed over
+// the target, so a link at the target is replaced, never written through.
+// Best-effort: a failure leaves no skip and removes the temp file. Never throws.
 function netSkipStart(dir, label, now) {
   if (!dir) return;
   let fd = null;
+  let tmp = null;
   try {
-    const flags = constants.O_WRONLY | constants.O_CREAT | constants.O_TRUNC | (constants.O_NONBLOCK ?? 0) | (constants.O_NOFOLLOW ?? 0);
-    fd = openSync(join(dir, NET_SKIP_FILE), flags, 0o600);
-    if (!fstatSync(fd).isFile()) return;
+    tmp = join(dir, `${NET_SKIP_FILE}.${process.pid}.${Math.random().toString(36).slice(2)}.tmp`);
+    fd = openSync(tmp, constants.O_WRONLY | constants.O_CREAT | constants.O_EXCL, 0o600);
     try { fchmodSync(fd, 0o600); } catch { /* best-effort */ }
     writeSync(fd, JSON.stringify({ proxy: label, until: now + NET_PROXY_SKIP_MS, network: netFileKey(dir) }));
+    closeSync(fd);
+    fd = null;
+    renameSync(tmp, join(dir, NET_SKIP_FILE));
+    tmp = null;
   } catch {
     /* best-effort */
   } finally {
     if (fd !== null) try { closeSync(fd); } catch { /* already closed */ }
+    if (tmp !== null) try { unlinkSync(tmp); } catch { /* never created */ }
   }
 }
 
@@ -316,18 +324,35 @@ function netSkipEnd(dir) {
 }
 
 // True when a direct answer came from ACP: a 2xx, or a body that is a JSON
-// object with `ok` false or a string `reason`, `error` or `code`. Reads a
-// clone, so the caller still gets the whole body. Never throws.
+// object with `ok` false or a string `reason`, `error` or `code`. Reads at
+// most NET_SHAPE_MAX_BYTES of a clone (more = not ACP's), so the caller
+// still gets the whole body. Never throws.
 async function netFromAcp(res) {
   if (res.ok) return true;
+  let reader = null;
   try {
-    const text = await res.clone().text();
-    if (text.length > NET_SHAPE_MAX_BYTES) return false;
-    const j = JSON.parse(text);
+    if (Number(res.headers.get("content-length")) > NET_SHAPE_MAX_BYTES) return false;
+    const body = res.clone().body;
+    if (!body) return false;
+    reader = body.getReader();
+    const chunks = [];
+    let total = 0;
+    for (;;) {
+      const { done, value } = await reader.read();
+      if (done) break;
+      total += value.byteLength;
+      if (total > NET_SHAPE_MAX_BYTES) return false;
+      chunks.push(value);
+    }
+    reader = null;
+    const j = JSON.parse(Buffer.concat(chunks).toString("utf8"));
     return !!j && typeof j === "object" && !Array.isArray(j) &&
       (j.ok === false || ["reason", "error", "code"].some((k) => typeof j[k] === "string"));
   } catch {
     return false;
+  } finally {
+    // Stop reading the clone; the caller's copy is unaffected.
+    if (reader) reader.cancel().catch(() => {});
   }
 }
 
@@ -2317,8 +2342,11 @@ async function handlePreToolUse() {
       // (400) with {decision, reason}. Routing those through the outage
       // posture made interactive sessions fail OPEN on a deliberate deny —
       // rate limits were simply unenforced — while unattended tiers denied
-      // with a misleading "gateway unreachable" message. 5xx and bodyless
-      // 4xx (e.g. the auth guard's 401) keep the outage posture.
+      // with a misleading "gateway unreachable" message. A 4xx without a
+      // decision goes to denyGatewayError: a 401/403 (the auth guard answers
+      // a rejected key with 401 { ok: false, reason: "unauthenticated" },
+      // plus a string `code` when the cause is known) is the key-rejected
+      // posture; any other 4xx, and every 5xx, keeps the outage posture.
       let code;
       if (res.status >= 400 && res.status < 500) {
         const verdict = await res.json().catch(() => null);

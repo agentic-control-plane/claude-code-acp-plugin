@@ -176,7 +176,7 @@ for (const status of [401, 403]) {
   });
 }
 
-test("d5. through a working proxy, a bodyless 401 is still the key-rejected outcome", needsTls, async () => {
+test("d5. through a working proxy (the normal path), a 401 without ACP's body is still the key-rejected outcome, as before", needsTls, async () => {
   await withStubs(() => ({ status: 401, raw: "", type: "text/plain" }), proxyAndCa, async ({ gateway, proxy, home }) => {
     const r = await runHook(home, gateway.base, PRE);
     assert.equal(r.decision, "deny");
