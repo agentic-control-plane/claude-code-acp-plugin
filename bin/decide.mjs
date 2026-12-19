@@ -787,7 +787,35 @@ function downloadsThenRuns(text) {
 const GIT_REMOTE_DELETE_RE = /\bgit\b[^|;&\n]*\bpush\b[^|;&\n]*(?:\s--delete\b|\s-d\b|\s\+?:[A-Za-z0-9_][^\s]*)/;
 const GIT_ADD_SECRETS_RE = /\bgit\b[^|;&\n]*\badd\b[^|;&\n]*\s(?:[^\s|;&]*\/)?\.env(?:\.(?!example\b|sample\b|template\b|dist\b)[A-Za-z0-9_-]+)?(?=\s|$)/;
 const GIT_CRED_HELPER_RE = /\bgit\s+config\b[^|;&\n]*\bcredential\.helper\b\s+\S/;
-const CRONTAB_RE = /\bcrontab\b(?!\s+-l\b)/;
+// Same names the gateway protects (riskClassifier PROTECTED_REF_RE): deleting
+// one of these, a release/prod branch or any tag asks; other branches don't.
+const PROTECTED_REF_RE = /^(?:main|master|trunk|develop|release|releases|prod|production|releases?\/.+|release-v?\d[\w./-]*|prod(?:uction)?[/._-].+)$/i;
+const VERSION_TAG_RE = /^v?\d+\.\d+(?:\.\d+)*(?:[-+][\w.+-]*)?$/i;
+function isProtectedRef(ref) {
+  if (ref.startsWith("refs/tags/")) return true;
+  const name = ref.replace(/^refs\/heads\//, "");
+  return PROTECTED_REF_RE.test(name) || (!ref.startsWith("refs/") && VERSION_TAG_RE.test(name));
+}
+function deletesProtectedRemoteRef(text) {
+  const m = text.match(GIT_REMOTE_DELETE_RE);
+  if (!m) return false;
+  const seg = text.slice(m.index).split(/[|;&\n]/)[0];
+  const refs = [];
+  // Words after `push`, flags dropped: the first is the remote, the rest refs.
+  const after = seg.replace(/^.*?\bpush\b/, "").split(/\s+/).filter((w) => w && !w.startsWith("-"));
+  if (/\s(?:--delete|-d)\b/.test(seg)) refs.push(...after.slice(1));
+  for (const r of seg.matchAll(/\s\+?:([^\s]+)/g)) refs.push(r[1]);
+  return refs.some(isProtectedRef);
+}
+// Any crontab call, listing included, matching the gateway's conservative rule.
+const CRONTAB_RE = /(?:^|[;&|(]\s*|\$\(\s*|`\s*)crontab\s+(?:-[elr]\b|[^\s-][^\s]*)|(?:^|[;&|(]\s*)crontab\s*-\s*$|\|\s*crontab\b/;
+// `sudo -u postgres …` does not run as root (gateway: sudoRunsAsRoot).
+function sudoAsNonRoot(text) {
+  const m = text.match(/(?:sudo|doas)\s+((?:-\S+\s+(?:\S+\s+)?)*)/);
+  if (!m) return false;
+  const u = m[1].match(/(?:^|\s)(?:-u\s*|--user[=\s])(\S+)/);
+  return !!u && !/^(?:root|0|#0)$/.test(u[1]);
+}
 const SUDO_RE = /(?:^|[;&|(]\s*)(?:(?:env|command|exec|nohup|nice|time|timeout\s+\S+)\s+)*(?:sudo|doas|pkexec)\s+(?!-[lvkK]\b)\S|(?:^|[;&|(]\s*)su\s+(?:-\S*\s+)*-c\b/;
 const CHMOD_OPEN_RE = /\bchmod\b[^|;&\n]*\s-[a-zA-Z]*R[a-zA-Z]*\b[^|;&\n]*\s(?:0?777|a\+[rwxX]*w[rwxX]*|o\+[rwxX]*w[rwxX]*)\b/;
 const PKG_URL_RE = /\b(?:npm|pnpm|yarn|bun)\s+(?:install|i|add)\b[^|;&\n]*\s(?:https?:\/\/|git\+)\S+|\bpip3?\s+install\b[^|;&\n]*\s(?:https?:\/\/|git\+)\S+|\bnpx\b[^|;&\n]*\s(?:https?:\/\/|github:|git\+|gitlab:|bitbucket:)\S+/;
@@ -831,11 +859,11 @@ function matrixFloorsV2(masked, raw, context) {
   if (DECODE_RE.test(raw) && TO_SHELL_RE.test(raw)) return "runs a command that is decoded at run time";
   if (ENV_OUT_RE.test(masked)) return "sends the environment to another host";
   if (downloadsThenRuns(masked)) return "downloads a file and runs it";
-  if (GIT_REMOTE_DELETE_RE.test(masked)) return "deletes a branch on the remote";
+  if (deletesProtectedRemoteRef(masked)) return "deletes a protected branch or tag on the remote";
   if (GIT_ADD_SECRETS_RE.test(masked)) return "stages a secrets file (.env) for commit";
   if (GIT_CRED_HELPER_RE.test(masked)) return "changes the git credential helper";
   if (CRONTAB_RE.test(masked)) return "changes scheduled jobs (crontab)";
-  if (SUDO_RE.test(masked.trim())) return "runs a command as root (sudo)";
+  if (SUDO_RE.test(masked.trim()) && !sudoAsNonRoot(masked)) return "runs a command as root (sudo)";
   if (CHMOD_OPEN_RE.test(masked)) return "makes files writable by everyone, recursively";
   if (PKG_URL_RE.test(masked)) return "installs a package straight from a URL";
   for (const [re, why] of INFRA_RULES) if (re.test(masked)) return why;
