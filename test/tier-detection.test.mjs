@@ -105,13 +105,27 @@ test("auto mode is a HUMAN at the terminal — interactive, not subagent", async
   assert.equal(sentTier(), "interactive");
 });
 
+test("cloud routine (entrypoint remote_trigger, auto mode) is unattended: background, attended claim false", async () => {
+  // Observed on a claude.ai routine run: CLAUDE_CODE_ENTRYPOINT=remote_trigger,
+  // permission_mode "auto". Its permission dialog is answered with nobody
+  // present, so a hold must go to the console, not the dialog.
+  await hook(pre({ permission_mode: "auto" }), { CLAUDE_CODE_ENTRYPOINT: "remote_trigger", CLAUDE_CODE_REMOTE: "true" });
+  assert.equal(sentTier(), "background");
+  assert.equal(captured[0].body.attended?.claim, false);
+});
+
+test("auto mode at a terminal still claims attended", async () => {
+  await hook(pre({ permission_mode: "auto" }), { CLAUDE_CODE_ENTRYPOINT: "cli" });
+  assert.equal(captured[0].body.attended?.claim, true);
+});
+
 test("headless -p run (entrypoint sdk-cli) reports background, not interactive", async () => {
   await hook(pre({ permission_mode: "default" }), { CLAUDE_CODE_ENTRYPOINT: "sdk-cli" });
   assert.equal(sentTier(), "background");
 });
 
 test("SDK-driven and CI entrypoints report background", async () => {
-  for (const entry of ["sdk-ts", "sdk-py", "mcp", "claude-code-github-action"]) {
+  for (const entry of ["sdk-ts", "sdk-py", "mcp", "claude-code-github-action", "remote_trigger"]) {
     captured = [];
     await hook(pre(), { CLAUDE_CODE_ENTRYPOINT: entry });
     assert.equal(sentTier(), "background", `entrypoint ${entry}`);

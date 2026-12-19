@@ -1678,8 +1678,10 @@ const headers = {
  *   2. headless/programmatic entrypoint or CI env ........ background
  *      (CLAUDE_CODE_ENTRYPOINT: "sdk-cli" is `claude -p`, "sdk-ts"/
  *      "sdk-py" are SDK-driven, "mcp" is `claude mcp serve`,
- *      "claude-code-github-action" is CI — nobody is watching any of
- *      them; "cli", IDE and desktop entrypoints are attended.)
+ *      "claude-code-github-action" is CI, "remote_trigger" is a
+ *      Claude Code cloud routine (scheduled or API-triggered run on
+ *      claude.ai) — nobody is watching any of them; "cli", IDE and
+ *      desktop entrypoints are attended.)
  *   3. Task-spawned subagent (hook input carries agent_id) subagent
  *   4. everything else — a human at a terminal/IDE, including
  *      permission_mode "auto" ........................... interactive
@@ -1688,7 +1690,7 @@ const headers = {
  * (the fail-open tier) LOUDLY — lapse.log line + detectError signal in
  * tier_signals so the server audits the fallback.
  */
-const HEADLESS_ENTRYPOINTS = ["sdk-cli", "sdk-ts", "sdk-py", "mcp", "claude-code-github-action"];
+const HEADLESS_ENTRYPOINTS = ["sdk-cli", "sdk-ts", "sdk-py", "mcp", "claude-code-github-action", "remote_trigger"];
 
 let _tierDetection = null;
 function detectAgentTier() {
@@ -2001,7 +2003,10 @@ async function handlePreToolUse() {
     // Code: omitted when the payload carries no permission_mode. Qwen Code:
     // always sent, false unless qwenAttended says a human can be asked.
     ...(IS_CLAUDE_CODE && typeof input.permission_mode === "string" && input.permission_mode
-      ? { attended: { claim: !/^(dontAsk|bypassPermissions)$/.test(input.permission_mode), source: "permission_mode", mode: input.permission_mode } }
+      // A headless entrypoint has nobody at the prompt whatever the mode
+      // says: a cloud routine runs in "auto" and its dialog is answered
+      // with no human present, so it never claims attended.
+      ? { attended: { claim: !/^(dontAsk|bypassPermissions)$/.test(input.permission_mode) && !HEADLESS_ENTRYPOINTS.includes(process.env.CLAUDE_CODE_ENTRYPOINT || ""), source: "permission_mode", mode: input.permission_mode } }
       : {}),
     ...(qwen ? { attended: qwen.attended } : {}),
     ...(toolContext ? { tool_context: toolContext } : {}),
