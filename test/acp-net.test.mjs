@@ -9,6 +9,7 @@ import { tmpdir } from "node:os";
 import { join } from "node:path";
 import net from "node:net";
 import { fileURLToPath } from "node:url";
+import { execFileSync } from "node:child_process";
 import { parseProxy, noProxyMatch, readNetworkFile, resolveNetwork, routeFor, tunnelFetch, acpFetch } from "../lib/acp-net.mjs";
 import { CERT, NO_CERT_REASON, startTlsGateway, startConnectProxy } from "./_net-stubs.mjs";
 
@@ -335,4 +336,77 @@ test("routeFor: only https URLs are routed, and only when something is configure
   assert.equal(resolveNetwork({ HTTPS_PROXY: "https://proxy.corp:8443" }, dir).proxy, null);
   assert.equal(resolveNetwork({ https_proxy: "socks5://proxy.corp:1080" }, dir).proxy, null);
   assert.equal(resolveNetwork({ https_proxy: "http://proxy.corp:8080" }, dir).proxy.label, "proxy.corp:8080");
+});
+
+// A caFile that is not a regular file of bundle size adds nothing: the request
+// still goes out (trusted through NODE_EXTRA_CA_CERTS) and does not hang.
+async function caFileIsIgnored(caFile) {
+  await withStubs(undefined, async (gateway) => {
+    const dir = netDir({ proxy: null, caFile });
+    const started = Date.now();
+    const res = await acpFetch(`${gateway.base}/govern/tool-use`, makeInit(), { env: { NODE_EXTRA_CA_CERTS: CERT }, dir });
+    assert.equal(res.status, 200);
+    assert.ok(Date.now() - started < 5000, "returned promptly");
+  });
+}
+
+let fifoPath = null;
+try {
+  fifoPath = join(tempDir(), "ca.fifo");
+  execFileSync("mkfifo", [fifoPath], { stdio: "ignore" });
+} catch { fifoPath = null; }
+
+test("a caFile that is a FIFO is skipped and the request returns promptly", {
+  ...needsTls, skip: needsTls.skip || (fifoPath ? false : "mkfifo is not available here"), timeout: 15000,
+}, async () => {
+  await caFileIsIgnored(fifoPath);
+});
+
+test("a caFile that is a directory is skipped", { ...needsTls, timeout: 15000 }, async () => {
+  await caFileIsIgnored(tempDir());
+});
+
+test("a caFile over 4 MB is not read, even when it holds the right certificate", { ...needsTls, timeout: 15000 }, async () => {
+  const big = join(tempDir(), "big-ca.pem");
+  const pem = readFileSync(CERT, "utf8");
+  writeFileSync(big, pem + "\n".repeat(4 * 1024 * 1024));
+  await caFileIsIgnored(big);
+  // Without the env file the oversized caFile is the only candidate: not trusted.
+  await withStubs(undefined, async (gateway) => {
+    const dir = netDir({ proxy: null, caFile: big });
+    await assert.rejects(
+      acpFetch(`${gateway.base}/govern/tool-use`, makeInit(), { env: {}, dir }),
+      /secure connection to localhost failed/);
+    assert.equal(gateway.seen.length, 0);
+  });
+  // The same certificate under the limit is trusted.
+  const small = join(tempDir(), "small-ca.pem");
+  writeFileSync(small, pem);
+  await withStubs(undefined, async (gateway) => {
+    const res = await acpFetch(`${gateway.base}/govern/tool-use`, makeInit(), { env: {}, dir: netDir({ proxy: null, caFile: small }) });
+    assert.equal(res.status, 200);
+  });
+});
+
+test("a signal aborted before or while the modules load rejects without opening a connection", async () => {
+  let sockets = 0;
+  const server = net.createServer((s) => { sockets++; s.destroy(); });
+  await new Promise((r) => server.listen(0, "127.0.0.1", r));
+  try {
+    const route = {
+      proxy: parseProxy(`http://127.0.0.1:${server.address().port}`), caFile: null, extraCaFile: null,
+      host: "127.0.0.1", port: 1, path: "/govern/tool-use",
+    };
+    const pre = new AbortController();
+    pre.abort();
+    await assert.rejects(tunnelFetch("https://127.0.0.1:1/govern/tool-use", makeInit({ signal: pre.signal }), route),
+      (err) => { assert.equal(err.name, "AbortError"); return true; });
+    // Aborted after the call starts, while the lazy imports are pending.
+    const mid = new AbortController();
+    const pending = tunnelFetch("https://127.0.0.1:1/govern/tool-use", makeInit({ signal: mid.signal }), route);
+    mid.abort();
+    await assert.rejects(pending, (err) => { assert.equal(err.name, "AbortError"); return true; });
+    await new Promise((r) => setTimeout(r, 50));
+    assert.equal(sockets, 0);
+  } finally { server.close(); }
 });
