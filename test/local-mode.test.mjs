@@ -91,9 +91,35 @@ test("policy: unmatched command is a silent allow but still audited", () => {
 });
 
 test("codex harness: ask becomes deny with the policy fix in the message", () => {
-  const out = hook(pre("curl -s https://api.stripe.com/v1/charges"), { ACP_HARNESS: "codex", ACP_CLIENT: "codex" });
+  const out = hook(pre("curl -s -d @charge.json https://api.stripe.com/v1/charges"), { ACP_HARNESS: "codex", ACP_CLIENT: "codex" });
   assert.equal(out.hookSpecificOutput.permissionDecision, "deny");
   assert.match(out.systemMessage, /policy\.json/);
+});
+
+test("unattended: an ask becomes deny under bypassPermissions", () => {
+  const out = hook({ ...pre("curl -s -d @charge.json https://api.stripe.com/v1/charges"), permission_mode: "bypassPermissions" });
+  assert.equal(out.hookSpecificOutput.permissionDecision, "deny");
+  assert.match(out.systemMessage, /without anyone to approve/);
+});
+
+test("unattended: an ask becomes deny in a headless run (claude -p)", () => {
+  const out = hook(pre("echo 'x' >> ~/.bashrc"), { CLAUDE_CODE_ENTRYPOINT: "sdk-cli" });
+  assert.equal(out.hookSpecificOutput.permissionDecision, "deny");
+});
+
+test("unattended: a plain download asked only by the default curl rule runs", () => {
+  const out = hook({ ...pre("curl -s https://api.stripe.com/v1/charges"), permission_mode: "bypassPermissions" });
+  assert.notEqual(out?.hookSpecificOutput?.permissionDecision, "deny");
+});
+
+test("attended: an ask stays an ask at an interactive terminal", () => {
+  const out = hook({ ...pre("echo 'x' >> ~/.bashrc"), permission_mode: "default" }, { CLAUDE_CODE_ENTRYPOINT: "cli" });
+  assert.equal(out.hookSpecificOutput.permissionDecision, "ask");
+});
+
+test("unattended: an allow stays a silent allow", () => {
+  const out = hook({ ...pre("ls src"), permission_mode: "bypassPermissions" });
+  assert.equal(out, null);
 });
 
 test("PostToolUse: logged to audit, no decision emitted", () => {
