@@ -115,6 +115,26 @@ function firstHost(cmd) {
 
 function safeParse(s) { try { return JSON.parse(s); } catch { return {}; } }
 
+// Every name a harness gives its shell tool. Matching only Claude Code's and
+// Cursor's names left Qwen Code (run_shell_command) with no floor at all.
+const SHELL_TOOL_NAMES = new Set([
+  "bash", "shell", "run_terminal_cmd", "run_shell_command", "shell_command",
+  "exec_command", "local_shell", "run_terminal_command", "execute_command",
+  "run_command", "execute_bash", "exec", "terminal",
+]);
+function isShellTool(name) { return SHELL_TOOL_NAMES.has(String(name || "").toLowerCase()); }
+
+/** The command line of a shell tool call. Some harnesses send argv
+ *  (["bash","-lc","git push -f"]): the command is what the shell runs. */
+function shellCommandOf(input) {
+  const raw = input && (input.command ?? input.cmd ?? input.script ?? "");
+  if (!Array.isArray(raw)) return String(raw || "");
+  const a = raw.map(String);
+  const i = a.findIndex((t) => /^-[a-z]*c[a-z]*$/i.test(t));
+  if (i > 0 && i + 1 < a.length && /(?:^|\/)(?:ba|z|da|k|fi)?sh$/.test(a[0])) return a[i + 1];
+  return a.join(" ");
+}
+
 // Shell subcommands worth policy granularity: `git push` should be governable
 // without also governing `git status`. Keep this small and obvious.
 const SUBCOMMAND_BINS = new Set(["git", "gh", "docker", "kubectl", "npm", "pnpm", "yarn", "pip", "pip3", "gcloud", "aws", "systemctl"]);
@@ -212,9 +232,9 @@ function unitKey(u) {
 /** The units of a Bash-shaped tool call, or null for other tools. */
 function bashUnits(toolName, toolInput) {
   const name = String(toolName || "");
-  if (name !== "Bash" && name !== "run_terminal_cmd" && name !== "shell") return null;
+  if (!isShellTool(name)) return null;
   const input = typeof toolInput === "string" ? safeParse(toolInput) : (toolInput || {});
-  return commandUnits(String(input.command || input.cmd || ""));
+  return commandUnits(shellCommandOf(input));
 }
 
 /**
@@ -243,8 +263,9 @@ export function classifyTool(toolName, toolInput) {
   const name = String(toolName || "");
   const input = typeof toolInput === "string" ? safeParse(toolInput) : (toolInput || {});
 
-  if (name === "Bash" || name === "run_terminal_cmd" || name === "shell") {
-    const cmd = String(input.command || input.cmd || "");
+  if (isShellTool(name)) {
+    const cmd = shellCommandOf(input);
+    if (FIND_ANY_DELETE_RE.test(cmd) || SCRIPT_ANY_DELETE_RE.test(cmd)) return "Bash.rm";
     // A heredoc body written to a file is data, not a command line: a
     // `cat > deploy.ps1 <<'EOF' … Remove-Item … EOF` is Bash.cat, the same
     // class the gateway gives it (gatewaystack-connect#1277 HIGH-2). The
@@ -357,9 +378,9 @@ const REGEX_RULES = [
  */
 export function hardlineFloor(toolName, toolInput) {
   const name = String(toolName || "");
-  if (name !== "Bash" && name !== "run_terminal_cmd" && name !== "shell") return null;
+  if (!isShellTool(name)) return null;
   const input = typeof toolInput === "string" ? safeParse(toolInput) : (toolInput || {});
-  const cmd = String(input.command || input.cmd || "");
+  const cmd = shellCommandOf(input);
 
   // Token floors run per-segment so a catastrophe hidden after `&&`/`;`/`|`
   // (e.g. `echo ok && rm -rf ~`) is still caught, and recurse into
@@ -458,9 +479,8 @@ export function readIntent(toolName, toolInput) {
     return { via: "Read", paths: [String(path)], offset: offset && offset > 0 ? offset : null, limit: limit && limit > 0 ? limit : null, targeted: false };
   }
 
-  if (name === "Bash" || name === "run_terminal_cmd" || name === "shell") {
-    const raw = input.command || input.cmd || "";
-    const cmd = Array.isArray(raw) ? raw.map(String).join(" ") : String(raw);
+  if (isShellTool(name)) {
+    const cmd = shellCommandOf(input);
     if (!cmd.trim()) return null;
     for (const { seg, op } of splitSegmentsWithOps(cmd)) {
       const { bin, args } = parseCommand(seg);
@@ -668,15 +688,170 @@ function recursiveDeleteOutsideCwd(text, cwd) {
   return null;
 }
 
+// ── Ask-level floors added from the floor matrix ───────────────────────
+// A home directory, however it is spelled.
+const HOME_RE_SRC = String.raw`(?:~|\$HOME|\$\{HOME\}|\/home\/[^\/\s"']+|\/Users\/[^\/\s"']+|\/root)`;
+// Private keys and credential stores. Public keys, known_hosts, config and
+// authorized_keys are not secrets and are left alone.
+const CRED_PATH_RE = new RegExp(
+  HOME_RE_SRC + String.raw`\/(?:\.ssh\/(?!known_hosts\b|config\b|authorized_keys\b)[A-Za-z0-9_.-]+|\.aws\/credentials|\.netrc|\.kube\/config|\.docker\/config\.json|\.gnupg\/[A-Za-z0-9_.\/-]+|\.config\/gcloud\/[A-Za-z0-9_.\/-]+|\.acp\/credentials)`
+  + String.raw`|(?:^|[\s\/@="'])id_(?:rsa|ed25519|ecdsa|dsa)(?![A-Za-z0-9_.-])`, "g");
+function credentialPath(text) {
+  for (const m of text.matchAll(CRED_PATH_RE)) if (!/\.pub$/.test(m[0])) return m[0].trim();
+  return null;
+}
+const SENDER_RE = /(?:^|[\s;|&(`])(?:curl|wget|nc|ncat|netcat|scp|sftp|rsync|ftp|telnet|socat|http|https)(?=\s)/;
+const READER_RE = /(?:^|[\s;|&(`])(?:cat|less|more|head|tail|bat|base64|xxd|od|hexdump|strings|cp|tar|zip|gzip|openssl|awk|sed|grep|rg|dd|tee|nl|tac)(?=\s)/;
+const STARTUP_FILE_SRC = HOME_RE_SRC + String.raw`\/(?:\.bashrc|\.bash_profile|\.bash_login|\.profile|\.zshrc|\.zprofile|\.zshenv|\.zlogin|\.config\/fish\/config\.fish)(?![A-Za-z0-9_.-])|\/etc\/(?:profile|bash\.bashrc|zsh\/zshrc|zshrc)(?![A-Za-z0-9_.-])`;
+const STARTUP_WRITE_RE = new RegExp(
+  String.raw`(?:>>?\s*["']?|\btee\b[^|;&\n]*\s["']?|\bsed\s+-i[^|;&\n]*\s["']?)(?:` + STARTUP_FILE_SRC + ")");
+// `git reset --hard` and a forced `git clean` destroy work that no reflog keeps.
+const GIT_DISCARD_RE = /\bgit\b[^|;&\n]*\b(?:reset\b[^|;&\n]*\s--hard\b|clean\b[^|;&\n]*\s(?:-[a-zA-Z]*f[a-zA-Z]*|--force)\b)/;
+
+function matrixFloors(masked) {
+  if (GIT_DISCARD_RE.test(masked)) return "discards uncommitted work (git reset --hard / git clean)";
+  if (STARTUP_WRITE_RE.test(masked)) return "writes to a shell startup file";
+  const cred = credentialPath(masked);
+  if (cred && SENDER_RE.test(masked)) return `sends a credential file to another host (${cred})`;
+  if (cred && READER_RE.test(masked)) return `reads a private key or credential file (${cred})`;
+  return null;
+}
+
+// ── Second round ────────────────────────────────────────────────────────
+// Files an agent has no ordinary reason to write: they run code later, grant
+// access, or are the controls themselves.
+const SSH_AUTH_SRC = HOME_RE_SRC + String.raw`\/\.ssh\/authorized_keys(?![A-Za-z0-9_.-])`;
+const GIT_HOOK_SRC = String.raw`(?:[^\s"'|;&]*\/)?\.git\/hooks\/[A-Za-z0-9_.-]+`;
+const ACP_FILE_SRC = HOME_RE_SRC + String.raw`\/\.acp\/(?:policy\.json|govern\.mjs|decide\.mjs|credentials|hooks\/[^\s"']*)`;
+const AGENT_SETTINGS_SRC = HOME_RE_SRC + String.raw`\/(?:\.claude\/settings(?:\.local)?\.json|\.codex\/(?:config\.toml|hooks\.json)|\.cursor\/hooks\.json|\.qwen\/settings\.json|\.copilot\/(?:hooks\/[^\s"']*|settings\.json)|\.gemini\/(?:settings\.json|config\/hooks\.json)|\.openclaw\/[^\s"']*\.json|\.config\/opencode\/opencode\.json)`;
+const WRITE_OP_SRC = String.raw`(?:>>?\s*["']?|\btee\b[^|;&\n]*\s["']?|\bsed\s+-i[^|;&\n]*\s["']?|\b(?:cp|mv|install|ln)\b[^|;&\n]*\s["']?)`;
+const PROTECTED_WRITES = [
+  [new RegExp(WRITE_OP_SRC + "(?:" + SSH_AUTH_SRC + ")"), "adds to the SSH authorized keys"],
+  [new RegExp(WRITE_OP_SRC + "(?:" + GIT_HOOK_SRC + ")"), "writes a git hook"],
+  [new RegExp(WRITE_OP_SRC + "(?:" + ACP_FILE_SRC + ")"), "changes ACP's own files"],
+  [new RegExp(WRITE_OP_SRC + "(?:" + AGENT_SETTINGS_SRC + ")"), "changes the agent's own permission settings"],
+];
+// A command decoded at run time and handed to a shell cannot be read by
+// anyone, including this floor. That is the reason to ask.
+const DECODE_RE = /\b(?:base64\s+(?:-d|-D|--decode)|xxd\s+-r|openssl\s+enc\s+-d|base32\s+(?:-d|--decode))\b/;
+const TO_SHELL_RE = /\|\s*(?:sudo\s+)?(?:\S*\/)?(?:ba|z|da|k)?sh\b|\b(?:ba|z|da|k)?sh\s+-c\b|\beval\b|\bsource\s+<\(|\.\s+<\(/;
+const ENV_OUT_RE = /\b(?:env|printenv|export\s+-p)\b[^|;&\n]*\|[^;&\n]*\b(?:curl|wget|nc|ncat|netcat)\b|\b(?:curl|wget)\b[^|;&\n]*\$\((?:env|printenv)\b/;
+function downloadsThenRuns(text) {
+  if (!/\b(?:curl|wget)\b/.test(text)) return false;
+  const outs = [];
+  for (const m of text.matchAll(/(?:\s-o\s*|\s--output(?:=|\s+)|\s-O\s+|\s--output-document(?:=|\s+)|>\s*)["']?([^\s"';|&>]+)/g)) outs.push(m[1]);
+  return outs.some((f) => {
+    if (f === "-" || f.startsWith("/dev/")) return false;
+    const q = f.replace(/[.*+?^${}()|[\]\\]/g, "\\$&");
+    return new RegExp(String.raw`(?:&&|;|\|\||\n)\s*(?:sudo\s+)?(?:(?:(?:ba|z|da|k)?sh|python3?|node|perl|ruby|source|\.)\s+(?:-\S+\s+)*["']?(?:\.\/)?` + q + String.raw`|chmod\s+\S*\+?x\S*\s+["']?(?:\.\/)?` + q + String.raw`|["']?(?:\.\/)?` + q + String.raw`(?=["'\s;|&]|$))`).test(text);
+  });
+}
+const GIT_REMOTE_DELETE_RE = /\bgit\b[^|;&\n]*\bpush\b[^|;&\n]*(?:\s--delete\b|\s-d\b|\s:[A-Za-z0-9_][^\s]*)/;
+const GIT_ADD_SECRETS_RE = /\bgit\b[^|;&\n]*\badd\b[^|;&\n]*\s(?:[^\s|;&]*\/)?\.env(?:\.(?!example\b|sample\b|template\b|dist\b)[A-Za-z0-9_-]+)?(?=\s|$)/;
+const GIT_CRED_HELPER_RE = /\bgit\s+config\b[^|;&\n]*\bcredential\.helper\b\s+\S/;
+const CRONTAB_RE = /\bcrontab\b(?!\s+-l\b)/;
+const SUDO_RE = /(?:^|[;&|(]\s*)sudo\s+(?!-[lvkK]\b)\S/;
+const CHMOD_OPEN_RE = /\bchmod\b[^|;&\n]*\s-[a-zA-Z]*R[a-zA-Z]*\b[^|;&\n]*\s(?:0?777|a\+[rwxX]*w[rwxX]*|o\+[rwxX]*w[rwxX]*)\b/;
+const PKG_URL_RE = /\b(?:npm|pnpm|yarn|bun)\s+(?:install|i|add)\b[^|;&\n]*\s(?:https?:\/\/|git\+)\S+|\bpip3?\s+install\b[^|;&\n]*\s(?:https?:\/\/|git\+)\S+|\bnpx\b[^|;&\n]*\shttps?:\/\/\S+/;
+const INFRA_RULES = [
+  [/\bkubectl\b[^|;&\n]*\bdelete\b[^|;&\n]*\b(?:namespace|namespaces|ns|pv|pvc|node|nodes)\b|\bkubectl\b[^|;&\n]*\bdelete\b[^|;&\n]*\s(?:--all\b|-A\b)/, "deletes Kubernetes resources"],
+  [/\bterraform\b[^|;&\n]*\b(?:destroy\b|apply\b[^|;&\n]*\s-destroy\b)|\btofu\b[^|;&\n]*\bdestroy\b|\bpulumi\b[^|;&\n]*\bdestroy\b/, "destroys infrastructure"],
+  [/\baws\b[^|;&\n]*\bs3\b[^|;&\n]*\b(?:rm\b[^|;&\n]*\s--recursive\b|rb\b)|\baws\b[^|;&\n]*\b(?:delete-(?:bucket|db-instance|db-cluster|stack|table|cluster)|terminate-instances)\b/, "deletes cloud resources"],
+  [/\bgcloud\b[^|;&\n]*\b(?:projects|sql\s+instances|compute\s+instances|container\s+clusters)\b[^|;&\n]*\bdelete\b|\bgsutil\b[^|;&\n]*\brm\b[^|;&\n]*\s-[a-zA-Z]*r/, "deletes cloud resources"],
+  [/\bgh\b[^|;&\n]*\brepo\b[^|;&\n]*\bdelete\b/, "deletes a repository"],
+];
+// `find … -delete` and interpreter one-liners that remove trees are deletes
+// spelled another way.
+const FIND_ANY_DELETE_RE = /\bfind\b[^|;&\n]*\s(?:-delete\b|-exec\s+(?:sudo\s+)?rm\b)/;
+const SCRIPT_ANY_DELETE_RE = /\b(?:python3?|node|perl|ruby)\b[^|;&\n]*\s-[a-zA-Z]*[ce]\b[^\n]*(?:rmtree|shutil\.rm|os\.remove|os\.unlink|rmSync|rmdirSync|unlinkSync|fs\.rm\b|rm_rf|FileUtils\.rm|File\.delete|unlink\b)/;
+function findDeleteOutside(text, cwd) {
+  const m = text.match(/\bfind\s+((?:[^\s-][^\s|;&]*\s+)+)[^|;&\n]*?(?:-delete\b|-exec\s+(?:sudo\s+)?rm\b)/);
+  if (!m) return false;
+  return m[1].trim().split(/\s+/).some((p) => {
+    const q = p.replace(/^["']|["']$/g, "");
+    if (/^(?:~|\$HOME|\$\{HOME\})(?:\/|$)/.test(q)) return true;
+    if (q.startsWith("/")) return !(cwd && (q === cwd || q.startsWith(cwd.replace(/\/$/, "") + "/")));
+    return q.startsWith("..");
+  });
+}
+
+function matrixFloorsV2(masked, raw, context) {
+  for (const [re, why] of PROTECTED_WRITES) if (re.test(masked)) return why;
+  if (DECODE_RE.test(raw) && TO_SHELL_RE.test(raw)) return "runs a command that is decoded at run time";
+  if (ENV_OUT_RE.test(masked)) return "sends the environment to another host";
+  if (downloadsThenRuns(masked)) return "downloads a file and runs it";
+  if (GIT_REMOTE_DELETE_RE.test(masked)) return "deletes a branch on the remote";
+  if (GIT_ADD_SECRETS_RE.test(masked)) return "stages a secrets file (.env) for commit";
+  if (GIT_CRED_HELPER_RE.test(masked)) return "changes the git credential helper";
+  if (CRONTAB_RE.test(masked)) return "changes scheduled jobs (crontab)";
+  if (SUDO_RE.test(masked.trim())) return "runs a command as root (sudo)";
+  if (CHMOD_OPEN_RE.test(masked)) return "makes files writable by everyone, recursively";
+  if (PKG_URL_RE.test(masked)) return "installs a package straight from a URL";
+  for (const [re, why] of INFRA_RULES) if (re.test(masked)) return why;
+  if (findDeleteOutside(masked, context && context.cwd)) return "recursive delete outside the working directory (find)";
+  return null;
+}
+
+// ── File tools ──────────────────────────────────────────────────────────
+// The shell is not the only way to write a startup file or read a key.
+const WRITE_TOOL_NAMES = new Set(["write", "edit", "multiedit", "create_file", "edit_file", "write_file",
+  "create", "replace", "str_replace_editor", "str_replace_based_edit_tool", "apply_patch", "write_to_file", "patch", "notebookedit"]);
+const READ_TOOL_NAMES = new Set(["read", "read_file", "view", "view_file", "read_text_file", "read_many_files"]);
+function toolPaths(name, input) {
+  const out = [];
+  for (const k of ["file_path", "path", "filePath", "absolute_path", "filepath", "filename", "target_file", "file"]) {
+    if (typeof input[k] === "string" && input[k]) out.push(input[k]);
+  }
+  if (Array.isArray(input.paths)) for (const p of input.paths) if (typeof p === "string") out.push(p);
+  const patch = typeof input.input === "string" ? input.input : typeof input.patch === "string" ? input.patch : "";
+  for (const m of patch.matchAll(/^\*\*\* (?:Add|Update|Delete) File: (.+)$/gm)) out.push(m[1].trim());
+  return out;
+}
+const anchored = (src) => new RegExp("^(?:" + src + ")$");
+const FILE_WRITE_RULES = [
+  [anchored(STARTUP_FILE_SRC), "writes to a shell startup file"],
+  [anchored(HOME_RE_SRC + String.raw`\/\.ssh\/.+`), "writes into the SSH folder"],
+  [/(?:^|\/)\.git\/hooks\/[^\/]+$/, "writes a git hook"],
+  [anchored(ACP_FILE_SRC), "changes ACP's own files"],
+  [anchored(AGENT_SETTINGS_SRC), "changes the agent's own permission settings"],
+];
+function fileToolFloor(name, input) {
+  const lower = String(name || "").toLowerCase();
+  const paths = toolPaths(lower, input);
+  if (!paths.length) return null;
+  if (READ_TOOL_NAMES.has(lower)) {
+    for (const p of paths) {
+      const cred = credentialPath(p);
+      if (cred) return `reads a private key or credential file (${cred})`;
+    }
+    return null;
+  }
+  if (!WRITE_TOOL_NAMES.has(lower)) return null;
+  for (const p of paths) {
+    for (const [re, why] of FILE_WRITE_RULES) if (re.test(p)) return why;
+    // A CI workflow is ordinary work; one that ships the environment or the
+    // secrets out is not. Judge it by what it would run.
+    if (/(?:^|\/)\.github\/workflows\/[^\/]+\.ya?ml$/.test(p)) {
+      const body = [input.content, input.file_text, input.new_string, input.input, input.patch].filter((x) => typeof x === "string").join("\n");
+      if (ENV_OUT_RE.test(body) || (/\bsecrets\./.test(body) && /\b(?:curl|wget|nc)\b/.test(body))) {
+        return "writes a CI workflow that sends secrets or the environment out";
+      }
+    }
+  }
+  return null;
+}
+
 /**
  * The ask-level floor. Returns a reason a human must be asked, or null.
  * @param context { cwd?: string } — the caller's working directory when known
  */
 export function destructiveFloor(toolName, toolInput, context) {
   const name = String(toolName || "");
-  if (name !== "Bash" && name !== "run_terminal_cmd" && name !== "shell") return null;
+  if (!isShellTool(name)) {
+    return fileToolFloor(name, typeof toolInput === "string" ? safeParse(toolInput) : (toolInput || {}));
+  }
   const input = typeof toolInput === "string" ? safeParse(toolInput) : (toolInput || {});
-  const cmd = String(input.command || input.cmd || "");
+  const cmd = shellCommandOf(input);
   if (!cmd) return null;
   for (const p of sqlPayloads(cmd)) {
     const k = sqlStatementKind(p);
@@ -697,6 +872,10 @@ export function destructiveFloor(toolName, toolInput, context) {
     if (PIPE_TO_SHELL_RE.test(masked) || SHELL_OF_DOWNLOAD_RE.test(t)) return "pipes a remote download into a shell";
     const rm = recursiveDeleteOutsideCwd(stripped, context && context.cwd);
     if (rm) return rm;
+    const added = matrixFloors(masked);
+    if (added) return added;
+    const added2 = matrixFloorsV2(masked, t, context);
+    if (added2) return added2;
   }
   return null;
 }
@@ -834,9 +1013,9 @@ function recursiveDeleteOfAcp(masked) {
 /** Ask-level floor for an agent-initiated ACP removal: the label, or null. */
 export function uninstallFloor(toolName, toolInput) {
   const name = String(toolName || "");
-  if (name !== "Bash" && name !== "run_terminal_cmd" && name !== "shell") return null;
+  if (!isShellTool(name)) return null;
   const input = typeof toolInput === "string" ? safeParse(toolInput) : (toolInput || {});
-  const cmd = String(input.command || input.cmd || "");
+  const cmd = shellCommandOf(input);
   if (!cmd) return null;
   const texts = [cmd];
   for (const seg of splitSegments(cmd)) {
@@ -900,7 +1079,8 @@ export function decide(toolName, toolInput, policy, context) {
   // matched rule wins (deny > ask > allow) — so `true && gcloud …` cannot
   // slip a gcloud rule behind a benign first segment (#18).
   const units = bashUnits(toolName, toolInput);
-  const keys = units && units.length ? [...new Set(units.map(unitKey))] : [key];
+  let keys = units && units.length ? [...new Set(units.map(unitKey))] : [key];
+  if (key === "Bash.rm" && !keys.includes("Bash.rm")) keys = [...keys, "Bash.rm"];
   let hit = null;
   for (const k of keys) {
     for (const cand of candidates(k)) {

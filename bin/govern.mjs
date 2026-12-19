@@ -1594,6 +1594,16 @@ if (LOCAL && EARLY_HOOK_EVENT !== "UserPromptExpansion") {
   process.exit(0);
 }
 
+// Unattended, for the local path. Self-contained: runLocal runs before the
+// module-level constants detectAgentTier() reads are initialised.
+function localUnattended(inp) {
+  const mode = inp && inp.permission_mode;
+  if (mode === "bypassPermissions" || mode === "dontAsk") return true;
+  const entry = process.env.CLAUDE_CODE_ENTRYPOINT || "";
+  if (["sdk-cli", "sdk-ts", "sdk-py", "mcp", "claude-code-github-action"].includes(entry)) return true;
+  return /^(1|true|yes)$/i.test(process.env.CI ?? "") || /^(1|true|yes)$/i.test(process.env.ACP_HEADLESS ?? "");
+}
+
 async function runLocal(input) {
   const audit = (obj) => {
     try {
@@ -1648,6 +1658,13 @@ async function runLocal(input) {
       process.stdout.write(JSON.stringify({
         hookSpecificOutput: { hookEventName: "PreToolUse", permissionDecision: "deny", permissionDecisionReason: `[ACP] ${d.reason}` },
         systemMessage: `[ACP·local] Requires review (${d.reason}) — ${CANT_ASK_NAME} can't ask mid-run, so the call is blocked. To allow it, set the rule in ~/.acp/policy.json and re-run.`,
+      }));
+    } else if (localUnattended(input)) {
+      // Nobody is there to answer. An "ask" is not reliably a stop in
+      // bypassPermissions or headless runs: some commands went ahead. Deny.
+      process.stdout.write(JSON.stringify({
+        hookSpecificOutput: { hookEventName: "PreToolUse", permissionDecision: "deny", permissionDecisionReason: `[ACP] ${d.reason}` },
+        systemMessage: `[ACP·local] Requires review (${d.reason}) — this session runs without anyone to approve, so the call is blocked. To allow it, set the rule in ~/.acp/policy.json and re-run.`,
       }));
     } else {
       process.stdout.write(JSON.stringify({
