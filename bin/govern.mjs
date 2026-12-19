@@ -38,6 +38,10 @@
 // on the session's next PostToolUse as `pre_lapse`, so the gateway gets a
 // row for the call that ran ungoverned instead of only the local log. Note: before v0.6.5 this comment claimed fail-open while
 // the code failed closed — the posture is now real, decided, and tested.
+// A machine that has never had an answer from ACP (no ~/.acp/first-contact)
+// proceeds on every tier with a "not protected yet" notice and a lapse.log
+// line, unless the operator chose to fail closed or enrollment is required.
+// After the first answer the posture above applies unchanged.
 // Fails OPEN on /api/v1/scoped-tokens errors by default — server-side
 // per-tenant policy can flip this to fail-closed. The plugin currently
 // always fails open on token-request errors and surfaces a stderr warning;
@@ -419,7 +423,7 @@ const ACP_GOVERN = ACP_DEV_BASE ?? resolveAcpBase(
 // hook is also installed standalone (~/.acp/govern.mjs) with no plugin.json
 // beside it. Agreement with plugin.json / marketplace.json is enforced by
 // scripts/validate-manifest.mjs and test/plugin-version.test.mjs.
-const PLUGIN_VERSION = "0.35.0";
+const PLUGIN_VERSION = "0.36.0";
 
 // Console base for user-facing deep links (session receipt, #606; enrolment
 // hint). Validated like the gateway bases: a poisoned value would otherwise
@@ -1921,6 +1925,27 @@ async function handlePreToolUse() {
     // hardline or destructive call through, and the row is in the ledger
     // for the flush that follows recovery.
     if (applyOfflineFloors(input, "unreachable")) process.exit(0);
+    // Never connected: this machine has had no answer from ACP at all
+    // (typically a proxy or firewall stops the hook), so blocking would be
+    // a block by a product that has not worked here yet. Proceed on every
+    // tier, say so, and log it. An operator's fail-closed choice and a
+    // managed install that requires enrollment both keep today's posture.
+    // No markOutageCall(): the outage counter and its "Governed again" line
+    // are for machines that were connected.
+    if (!OPERATOR_FAIL_CLOSED && !REQUIRE_ENROLLMENT && neverConnected(ACP_DIR)) {
+      ledgerRecord(input, { decision: "allow", source: "ungoverned", reason: `never connected (${detail})`, mode: "unreachable" });
+      try {
+        appendFileSync(join(homedir(), ".acp", "lapse.log"),
+          JSON.stringify({ at: new Date().toISOString(), tool: input.tool_name, tier, detail, posture: "never-connected" }) + "\n");
+      } catch { /* the lapse log is best-effort — never block on it */ }
+      recordPendingLapse(input.session_id, input.tool_name, `never connected (${tier} tier): ${detail}`);
+      const show = claimNotProtectedNotice(ACP_DIR);
+      process.stdout.write(JSON.stringify({
+        hookSpecificOutput: { hookEventName: "PreToolUse", permissionDecision: "allow" },
+        ...(show ? { systemMessage: notProtectedMessage(detail) } : {}),
+      }));
+      process.exit(0);
+    }
     if (tier === "interactive" && !OPERATOR_FAIL_CLOSED) {
       ledgerRecord(input, { decision: "allow", source: "ungoverned", reason: `gateway unreachable (${detail})`, mode: "unreachable" });
       // Lapse, loudly, and leave an audit trail ACP never saw.
@@ -2150,6 +2175,7 @@ async function handlePreToolUse() {
         code = typeof verdict?.code === "string" ? verdict.code : undefined;
         if (verdict && (verdict.decision === "deny" || verdict.decision === "ask")) {
           recoveryLine = checkOutageRecovery();
+          markFirstContact(ACP_DIR, `${ACP_CLIENT}/${PLUGIN_VERSION}`);
         }
         if (verdict && verdict.decision === "deny") {
           denyByPolicy(verdict.reason || `denied (HTTP ${res.status})`, verdict.kind, verdict);
@@ -2166,6 +2192,7 @@ async function handlePreToolUse() {
     const data = await res.json();
     staleNotice = staleHookNotice(res, data);
     recoveryLine = checkOutageRecovery();
+    markFirstContact(ACP_DIR, `${ACP_CLIENT}/${PLUGIN_VERSION}`);
     if (data.decision === "deny") {
       denyByPolicy(data.reason || "policy did not return a reason", data.kind, data);
       return;
@@ -2199,10 +2226,7 @@ async function handlePreToolUse() {
       }
     }
   } catch (err) {
-    const reason = err && err.name === "AbortError"
-      ? "request timed out twice"
-      : (err && err.message ? err.message : "network error");
-    denyUnreachable(reason);
+    denyUnreachable(failureDetail(err, "request timed out twice", "network error"));
     return;
   }
 
@@ -3228,6 +3252,72 @@ function checkOutageRecovery() {
   } catch {
     return null;
   }
+}
+
+/* ── Never connected ──
+ * ~/.acp/first-contact is written once, the first time the policy check
+ * returns a verdict, and never rewritten. Every ACP hook on the machine
+ * shares it. While it is absent, a failed policy check is not an outage:
+ * the machine has not been protected yet (see failPostureOnOutage). */
+const FIRST_CONTACT_FILE = "first-contact";
+const NOT_PROTECTED_NOTICE_MS = 10 * 60 * 1000;
+
+// True only when <dir>/first-contact is cleanly absent. Any other error
+// reads as "connected", so a failed check keeps the stricter posture.
+function neverConnected(dir) {
+  try { lstatSync(join(dir, FIRST_CONTACT_FILE)); return false; }
+  catch (e) { return e?.code === "ENOENT"; }
+}
+
+// Called when the policy check returns a verdict. Writes once; never
+// throws; never rewrites.
+function markFirstContact(dir, client) {
+  try {
+    lstatSync(join(dir, FIRST_CONTACT_FILE));
+    return;
+  } catch (e) {
+    if (e?.code !== "ENOENT") return;
+  }
+  try {
+    mkdirSync(dir, { recursive: true });
+    writeFileSync(join(dir, FIRST_CONTACT_FILE), JSON.stringify({ at: new Date().toISOString(), client }) + "\n", { flag: "wx" });
+  } catch { /* already there, or not writable: never touch the call path */ }
+}
+
+// True when the notice should be shown now: at most once per 10 minutes per
+// machine. Fails toward showing: an unwritable marker repeats the notice, it
+// never hides it.
+function claimNotProtectedNotice(dir, now = Date.now()) {
+  const marker = join(dir, "notices", "not-protected");
+  try {
+    let last = 0;
+    try { last = Date.parse(readFileSync(marker, "utf8").trim()) || 0; } catch { /* absent */ }
+    if (last <= now && now - last < NOT_PROTECTED_NOTICE_MS) return false;
+    mkdirSync(join(dir, "notices"), { recursive: true });
+    writeFileSync(marker, new Date(now).toISOString());
+    return true;
+  } catch {
+    return true;
+  }
+}
+
+function notProtectedMessage(detail) {
+  const cert = /CERT|SELF_SIGNED|UNABLE_TO_VERIFY|certificate/i.test(String(detail));
+  return `[ACP] This machine isn't protected yet: ACP has never been reached from here (${detail}). `
+    + "This call ran without a policy check and was not recorded. "
+    + "Check that your network allows https://govern.agenticcontrolplane.com (a proxy or firewall may be blocking it), then re-run the installer. "
+    + (cert ? "The certificate was not trusted, which usually means a company proxy inspects HTTPS: re-running the installer lets it pick up your company's certificate. " : "")
+    + "Unchecked calls are listed in ~/.acp/lapse.log.";
+}
+
+// Reason text for a failed policy check: the message, plus the system error
+// code when there is one ("fetch failed" alone tells the user nothing;
+// "fetch failed: SELF_SIGNED_CERT_IN_CHAIN" does).
+function failureDetail(err, timeoutText, fallback = "network error") {
+  if (err?.name === "AbortError" || err?.name === "TimeoutError") return timeoutText;
+  const msg = err?.message || fallback;
+  const code = err?.cause?.code;
+  return typeof code === "string" && !msg.includes(code) ? `${msg}: ${code}` : msg;
 }
 
 function clearReceiptStats(sessionId) {

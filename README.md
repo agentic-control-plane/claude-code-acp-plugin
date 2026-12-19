@@ -36,7 +36,7 @@ Teammates in a Claude Code agent team are governed as subagents, like Task-spawn
 
 ### If ACP is unreachable
 
-Interactive sessions proceed with a loud `UNGOVERNED` warning, and the floors below still apply. Subagent, background and API sessions stay blocked until the gateway answers.
+Interactive sessions proceed with a loud `UNGOVERNED` warning, and the floors below still apply. Subagent, background and API sessions stay blocked until the gateway answers. A machine that has never had an answer from ACP (plugin 0.36.0+) is not blocked: every session proceeds with a "not protected yet" notice and a line in `~/.acp/lapse.log` until the first answer arrives, unless you set fail closed as below.
 
 To block interactive calls during an outage too, run `echo closed > ~/.acp/failmode` or set `ACP_FAIL_MODE=closed` (works from plugin 0.30.1). It only tightens: it never opens a blocked tier. Anyone with shell access can delete that file, so it is a setting, not a lock.
 
