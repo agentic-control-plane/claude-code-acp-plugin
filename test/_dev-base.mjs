@@ -6,6 +6,9 @@
 // variables. A spawn whose HOME is the real home directory gets a private
 // temp HOME instead, so no test ever touches ~/.acp. Test-only: product code
 // never reads ACP_TEST_DEV_BASE.
+// The same spawn also gets <HOME>/.acp/first-contact (a machine that has been
+// connected), unless its env carries ACP_TEST_NEVER_CONNECTED=1; that
+// variable is stripped too.
 import cp from "node:child_process";
 import { syncBuiltinESMExports } from "node:module";
 import { mkdirSync, mkdtempSync, writeFileSync } from "node:fs";
@@ -30,15 +33,33 @@ export function devBase(home, url) {
   return { HOME: home };
 }
 
+// Mark `home` as a machine that has already had an answer from ACP, so an
+// outage there gets the connected posture. Written once: an existing
+// first-contact (whatever it is) is left alone. A ~/.acp that a test made
+// read-only on purpose cannot be seeded, exactly as the hook itself cannot
+// record a first answer there; that spawn runs unseeded instead of the
+// helper throwing before the hook starts.
+export function seedFirstContact(home) {
+  try {
+    mkdirSync(join(home, ".acp"), { recursive: true });
+    writeFileSync(join(home, ".acp", "first-contact"),
+      `${JSON.stringify({ at: "2026-01-01T00:00:00.000Z", client: "test/0" })}\n`, { flag: "wx" });
+  } catch (e) {
+    if (!["EEXIST", "EACCES", "EPERM", "EROFS"].includes(e?.code)) throw e;
+  }
+}
+
 function prep(args) {
   const i = args.findIndex((a) => a && typeof a === "object" && !Array.isArray(a) && a.env);
   if (i < 0) return args;
   if (args[i].env.ACP_TEST_DEV_BASE !== "1") {
+    const rest = { ...args[i].env };
+    delete rest.ACP_TEST_NEVER_CONNECTED;
     const out = args.slice();
-    out[i] = { ...args[i], env: { ...args[i].env, NODE_OPTIONS: withNoProd(args[i].env.NODE_OPTIONS) } };
+    out[i] = { ...args[i], env: { ...rest, NODE_OPTIONS: withNoProd(rest.NODE_OPTIONS) } };
     return out;
   }
-  const { ACP_TEST_DEV_BASE, ACP_GOVERN_BASE, ACP_API_BASE, ...env } = args[i].env;
+  const { ACP_TEST_DEV_BASE, ACP_GOVERN_BASE, ACP_API_BASE, ACP_TEST_NEVER_CONNECTED, ...env } = args[i].env;
   const url = ACP_GOVERN_BASE || ACP_API_BASE;
   if (!url) throw new Error("ACP_TEST_DEV_BASE=1 needs ACP_GOVERN_BASE or ACP_API_BASE");
   if (!env.HOME || env.HOME === homedir()) {
@@ -46,6 +67,9 @@ function prep(args) {
     env.HOME = scratchHome;
   }
   Object.assign(env, devBase(env.HOME, url));
+  // Tests assume a machine that has been connected; a never-connected case
+  // asks for it with ACP_TEST_NEVER_CONNECTED=1.
+  if (ACP_TEST_NEVER_CONNECTED !== "1") seedFirstContact(env.HOME);
   env.NODE_OPTIONS = withNoProd(env.NODE_OPTIONS);
   const out = args.slice();
   out[i] = { ...args[i], env };
