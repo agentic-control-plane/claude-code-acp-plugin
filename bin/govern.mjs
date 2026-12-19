@@ -1654,7 +1654,10 @@ async function runLocal(input) {
     // Same harness quirk as the cloud path: Codex's parser only acts on
     // "deny", so ask → deny with the fix in the message (edit the local
     // policy, re-run). No dashboard link — there is no dashboard in local.
-    if (CANT_ASK) {
+    if ((CANT_ASK || localUnattended(input)) && d.unattendedOk) {
+      // Routine cleanup or a plain download, asked only by the broad default
+      // rule: let it run rather than fail a job nobody can approve (David 12-19).
+    } else if (CANT_ASK) {
       process.stdout.write(JSON.stringify({
         hookSpecificOutput: { hookEventName: "PreToolUse", permissionDecision: "deny", permissionDecisionReason: `[ACP] ${d.reason}` },
         systemMessage: `[ACP·local] Requires review (${d.reason}) — ${CANT_ASK_NAME} can't ask mid-run, so the call is blocked. To allow it, set the rule in ~/.acp/policy.json and re-run.`,

@@ -1147,6 +1147,31 @@ const SEVERITY = { allow: 0, ask: 1, deny: 2 };
  * @param context { files?: { [path]: { lines, bytes } }, harness?: string } — measured by the dispatcher
  * @returns { decision, reason, source, classified, contextGuard? }
  */
+// Routine work an unattended session may still do when the only thing
+// asking is the broad default rule "Bash.rm" or "Bash.curl" (David 12-19):
+// removing generated folders inside the project or under /tmp, and a single
+// plain download. One command, nothing chained, piped or substituted; no
+// upload flags. Anything else that asks is still refused when nobody can
+// approve, and every floor still applies.
+const GENERATED_DIR_RE = /^(?:\.\/)?(?:build|dist|out|target|node_modules|coverage|\.next|\.nuxt|\.turbo|\.cache|\.pytest_cache|\.mypy_cache|__pycache__|\.parcel-cache|\.svelte-kit|tmp|\.tmp)(?:\/[\w.@+-]+)*\/?$/;
+const CURL_UPLOAD_FLAG_RE = /^(?:-d|--data(?:-\w+)?|-F|--form(?:-string)?|-T|--upload-file|-X|--request|--json|-K|--config)$|^-[a-zA-Z]*[dFTXK]/;
+function unattendedRoutine(cand, allUnits, raw) {
+  // `bash -lc "rm -rf build"` (how Codex runs commands) is one command: drop
+  // the shell wrapper, keep what it runs.
+  const units = allUnits.filter((u) => !(/^(?:ba|z|da)?sh$/.test(u.bin) && u.args.some((a) => /^-\w*c$/.test(a))));
+  if (units.length !== 1 || /[|;&`$<>()\n\\]/.test(raw)) return false;
+  const { bin, args } = units[0];
+  if (cand === "Bash.rm" && bin === "rm") {
+    const targets = args.filter((a) => !a.startsWith("-"));
+    return targets.length > 0 && targets.every((t) => GENERATED_DIR_RE.test(t) || /^\/tmp\/[\w.@+-]+(?:\/[\w.@+-]+)*\/?$/.test(t))
+      && !targets.some((t) => t.split("/").includes(".."));
+  }
+  if (cand === "Bash.curl" && (bin === "curl" || bin === "wget")) {
+    return !args.some((a) => CURL_UPLOAD_FLAG_RE.test(a) || a.startsWith("@") || /^--post/.test(a));
+  }
+  return false;
+}
+
 export function decide(toolName, toolInput, policy, context) {
   const floor = hardlineFloor(toolName, toolInput);
   if (floor) return { decision: "deny", reason: floor, source: "hardline", classified: classifyTool(toolName, toolInput) };
@@ -1188,6 +1213,11 @@ export function decide(toolName, toolInput, policy, context) {
         const def = VALID.has(policy && policy.default) ? policy.default : "allow";
         return { decision: def, reason: `local policy: default → ${def}`, source: "default", classified: key, contextGuard: shadow };
       })();
+
+  if (result.decision === "ask" && hit && units && unattendedRoutine(hit.cand, units, shellCommandOf(typeof toolInput === "string" ? safeParse(toolInput) : (toolInput || {})))
+      && !destructiveFloor(toolName, toolInput, context) && !uninstallFloor(toolName, toolInput)) {
+    result.unattendedOk = true;
+  }
 
   // Uninstall floor (gatewaystack-connect#1229): an agent removing ACP
   // asks, in every mode — a policy allow cannot loosen it. Checked before
