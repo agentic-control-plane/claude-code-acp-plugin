@@ -47,7 +47,7 @@
 // always fails open on token-request errors and surfaces a stderr warning;
 // future versions will respect the server's `scopedTokensFailMode` policy.
 
-import { readFileSync, appendFileSync, existsSync, mkdirSync, writeFileSync, unlinkSync, readdirSync, statSync, lstatSync, openSync, readSync, closeSync, chmodSync } from "fs";
+import { readFileSync, appendFileSync, existsSync, mkdirSync, writeFileSync, unlinkSync, readdirSync, statSync, lstatSync, openSync, readSync, closeSync, chmodSync, fstatSync, constants } from "fs";
 import { homedir } from "os";
 import { join, isAbsolute } from "path";
 import { createHash } from "crypto";
@@ -111,6 +111,10 @@ function readDevBaseOverride(path, warn = () => {}) {
 // direct instead (a laptop that left the office network still has the
 // office proxy in network.json).
 const NET_PROXY_CONNECT_MS = 1000;
+
+// A CA file larger than this is not read: a certificate bundle is far
+// smaller, and a synchronous read of a huge file would stall the hook.
+const NET_CA_MAX_BYTES = 4 * 1024 * 1024;
 
 function netAbortError() {
   const e = new Error("This operation was aborted");
@@ -212,13 +216,34 @@ function routeFor(url, net) {
   };
 }
 
+// The text of a CA file, or null. Only a regular file of at most
+// NET_CA_MAX_BYTES is read: a FIFO or device would block the read past the
+// hook's time limit. Opened non-blocking and checked again on the descriptor,
+// so a path swapped between the two checks is still refused. Never throws.
+function netReadCaFile(path) {
+  let fd = null;
+  try {
+    if (!statSync(path).isFile()) return null;
+    fd = openSync(path, constants.O_RDONLY | (constants.O_NONBLOCK ?? 0));
+    const st = fstatSync(fd);
+    if (!st.isFile() || st.size > NET_CA_MAX_BYTES) return null;
+    return readFileSync(fd, "utf8");
+  } catch {
+    return null;
+  } finally {
+    if (fd !== null) try { closeSync(fd); } catch { /* already closed */ }
+  }
+}
+
 async function netLoadCa(route) {
   if (!route.caFile) return undefined; // Node's own trust list, NODE_EXTRA_CA_CERTS included
   const tls = await import("node:tls");
   const ca = [...tls.rootCertificates];
   for (const f of [route.extraCaFile, route.caFile]) {
     if (!f) continue;
-    try { ca.push(readFileSync(f, "utf8")); } catch { /* unreadable: keep the rest */ }
+    // Regular files of bundle size only; anything else adds nothing.
+    const text = netReadCaFile(f);
+    if (text !== null) ca.push(text);
   }
   return ca;
 }
@@ -348,6 +373,8 @@ async function tunnelFetch(url, init = {}, route) {
   if (signal?.aborted) throw netAbortError();
   const [http, tls, net] = await Promise.all([import("node:http"), import("node:tls"), import("node:net")]);
   const ca = await netLoadCa(route);
+  // Aborted while the modules or the CA file loaded: no listener saw it.
+  if (signal?.aborted) throw netAbortError();
   let rawSocket = null;
   let proxyNote = "";
   if (route.proxy) {
@@ -423,7 +450,7 @@ const ACP_GOVERN = ACP_DEV_BASE ?? resolveAcpBase(
 // hook is also installed standalone (~/.acp/govern.mjs) with no plugin.json
 // beside it. Agreement with plugin.json / marketplace.json is enforced by
 // scripts/validate-manifest.mjs and test/plugin-version.test.mjs.
-const PLUGIN_VERSION = "0.36.0";
+const PLUGIN_VERSION = "0.36.1";
 
 // Console base for user-facing deep links (session receipt, #606; enrolment
 // hint). Validated like the gateway bases: a poisoned value would otherwise
