@@ -1,9 +1,15 @@
+// Stale-hook notice escalation: the line reaches the human (not only the
+// model), and below the minimum supported version it shows at every fresh
+// session start instead of once a day.
+//
+// Run with: node --test test/stale-escalation.test.mjs
 
 import { test } from "node:test";
 import assert from "node:assert/strict";
 import { spawn } from "node:child_process";
 import { createServer } from "node:http";
-import { mkdtempSync, mkdirSync, writeFileSync, rmSync } from "node:fs";
+import { mkdtempSync, mkdirSync, writeFileSync, readFileSync, rmSync } from "node:fs";
+import { staleNoticeLevel, shouldShowStaleNotice } from "../lib/staleNotice.mjs";
 import { tmpdir } from "node:os";
 import { join, dirname } from "node:path";
 import { fileURLToPath } from "node:url";
@@ -16,8 +22,6 @@ const ROOT = join(dirname(fileURLToPath(import.meta.url)), "..");
 const GOVERN = join(ROOT, "bin", "govern.mjs");
 const LOOPBACK = [127, 0, 0, 1].join(".");
 
-const UPGRADE = "[ACP] Governance plugin claude-code-plugin v0.21.0 is outdated — v0.25.0 is current.";
-const OFFER = "[ACP] Enforcement would have held 3 calls this week. Turn it on: /acp-enforce";
 
 function freshHome() {
   const home = mkdtempSync(join(tmpdir(), "acp-stale-escalation-"));
@@ -43,7 +47,7 @@ function fakeGateway(attestBody, attestHeaders = {}) {
   });
 }
 
-function sessionStart(home, port) {
+function sessionStart(home, port, source) {
   return new Promise((resolve) => {
     const child = spawn(process.execPath, [GOVERN], {
       env: { PATH: process.env.PATH, HOME: home, ACP_TEST_DEV_BASE: "1", ACP_GOVERN_BASE: `http://${LOOPBACK}:${port}`, CLAUDE_CODE_ENTRYPOINT: "cli" },
@@ -55,7 +59,7 @@ function sessionStart(home, port) {
     child.stdout.on("data", (c) => { stdout += c; });
     child.stderr.on("data", (c) => { stderr += c; });
     child.on("close", (status) => { clearTimeout(killer); resolve({ status, stdout, stderr }); });
-    child.stdin.end(JSON.stringify({ hook_event_name: "SessionStart", session_id: "s-43", cwd: "/work" }));
+    child.stdin.end(JSON.stringify({ hook_event_name: "SessionStart", session_id: "s-43", cwd: "/work", ...(source ? { source } : {}) }));
   });
 }
 
@@ -70,13 +74,6 @@ function parseOne(stdout) {
   return out;
 }
 
-// Escalation by severity. Evidence: a machine sat on 0.31.0 while 0.36.2
-// was current; the stale line went to the model only and once a day, so
-// the human never saw it. Now: the stale line also reaches the human, and
-// below-minimum shows on EVERY session start.
-
-import { staleNoticeLevel, shouldShowStaleNotice } from "../lib/staleNotice.mjs";
-import { readFileSync } from "node:fs";
 
 test("staleNoticeLevel: below_min wins, then outdated, else null", () => {
   assert.equal(staleNoticeLevel({ current: "0.4.0", latest: "0.16.0", minGood: "0.12.0" }), "below_min");
@@ -139,6 +136,67 @@ test("outdated + human-worded upgrade_notice: one human line, not two", async ()
     const out = parseOne((await sessionStart(home, gw.port)).stdout);
     assert.ok(out.systemMessage.includes(UP));
     assert.doesNotMatch(out.systemMessage, /governance hook v.* is outdated/);
+  } finally {
+    gw.server.close();
+    rmSync(home, { recursive: true, force: true });
+  }
+});
+
+const BELOW_MIN = { "X-ACP-Latest-Version": "99.0.0", "X-ACP-Min-Good-Version": "98.0.0" };
+
+test("below minimum + server upgrade_notice: human sees both lines", async () => {
+  const home = freshHome();
+  const UP = "[ACP] A newer ACP plugin is available. Run /acp-upgrade";
+  const gw = await fakeGateway({ ok: true, verdict: "attested", upgrade_notice: UP }, BELOW_MIN);
+  try {
+    const out = parseOne((await sessionStart(home, gw.port)).stdout);
+    assert.ok(out.systemMessage.includes(UP));
+    assert.match(out.systemMessage, /below the minimum supported v98\.0\.0/);
+  } finally {
+    gw.server.close();
+    rmSync(home, { recursive: true, force: true });
+  }
+});
+
+test("outdated, upgrade line already shown today: stale line reaches the human", async () => {
+  const home = freshHome();
+  writeFileSync(join(home, ".acp", ".upgrade-notice"), String(Date.now()));
+  const UP = "[ACP] A newer ACP plugin is available. Run /acp-upgrade";
+  const gw = await fakeGateway({ ok: true, verdict: "attested", upgrade_notice: UP }, { "X-ACP-Latest-Version": "99.0.0" });
+  try {
+    const out = parseOne((await sessionStart(home, gw.port)).stdout);
+    assert.ok(!out.systemMessage.includes(UP));
+    assert.match(out.systemMessage, /governance hook v.* is outdated \(v99\.0\.0 current\)/);
+  } finally {
+    gw.server.close();
+    rmSync(home, { recursive: true, force: true });
+  }
+});
+
+test("below minimum: /clear, resume and compaction do not repeat it the same day", async () => {
+  const home = freshHome();
+  const gw = await fakeGateway({ ok: true, verdict: "attested" }, BELOW_MIN);
+  try {
+    parseOne((await sessionStart(home, gw.port, "startup")).stdout);
+    for (const source of ["clear", "resume", "compact"]) {
+      const r = await sessionStart(home, gw.port, source);
+      assert.equal(r.stdout.trim(), "", `quiet on ${source}`);
+    }
+  } finally {
+    gw.server.close();
+    rmSync(home, { recursive: true, force: true });
+  }
+});
+
+test("below minimum: the model sees it at most once a day even though the human sees it every start", async () => {
+  const home = freshHome();
+  const gw = await fakeGateway({ ok: true, verdict: "attested" }, BELOW_MIN);
+  try {
+    const first = parseOne((await sessionStart(home, gw.port)).stdout);
+    assert.match(first.hookSpecificOutput.additionalContext, /below the minimum supported/);
+    const second = parseOne((await sessionStart(home, gw.port)).stdout);
+    assert.match(second.systemMessage, /below the minimum supported/);
+    assert.equal(second.hookSpecificOutput, undefined);
   } finally {
     gw.server.close();
     rmSync(home, { recursive: true, force: true });
