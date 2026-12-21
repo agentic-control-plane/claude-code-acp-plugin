@@ -598,7 +598,7 @@ const ACP_GOVERN = ACP_DEV_BASE ?? resolveAcpBase(
 // hook is also installed standalone (~/.acp/govern.mjs) with no plugin.json
 // beside it. Agreement with plugin.json / marketplace.json is enforced by
 // scripts/validate-manifest.mjs and test/plugin-version.test.mjs.
-const PLUGIN_VERSION = "0.36.4";
+const PLUGIN_VERSION = "0.36.5";
 
 // Console base for user-facing deep links (session receipt, #606; enrolment
 // hint). Validated like the gateway bases: a poisoned value would otherwise
@@ -1903,7 +1903,7 @@ const UPDATE_CMD = (
  *  line, already written to stderr, or null. Sync, never throws. The
  *  "current" version is the higher of what the gateway sent and what the
  *  local marketplace clone holds — never a constant in this file. */
-function staleHookNotice(res, data) {
+function staleHookNotice(res, data, { everySessionIfBelowMin = false } = {}) {
   try {
     const fromHeaders = readVersionHeaders(res);
     const gatewayLatest = fromHeaders.latest
@@ -1913,7 +1913,15 @@ function staleHookNotice(res, data) {
       ?? (typeof data?.minGoodVersion === "string" && data.minGoodVersion.trim() ? data.minGoodVersion.trim() : null);
     const text = staleNoticeText({ current: PLUGIN_VERSION, latest, minGood, updateCmd: UPDATE_CMD });
     if (!text) return null;
-    if (!shouldNoticeNow({ markerPath: STALE_NOTICE_MARKER })) return null;
+    // Below the minimum supported version, denies may not be enforced: at
+    // SessionStart that line shows every session, not once a day. Every
+    // other event (and merely-outdated) keeps the 24h marker so it never
+    // becomes per-call noise. Mirrors lib/staleNotice.mjs (staleNoticeLevel).
+    const belowMin = !!minGood && compareSemver(PLUGIN_VERSION, minGood) < 0;
+    const show = (everySessionIfBelowMin && belowMin)
+      ? (shouldNoticeNow({ markerPath: STALE_NOTICE_MARKER }), true)
+      : shouldNoticeNow({ markerPath: STALE_NOTICE_MARKER });
+    if (!show) return null;
     process.stderr.write(text + "\n");
     return text;
   } catch {
@@ -2960,11 +2968,12 @@ async function handleSessionStart() {
   let offer = null;
   let catchUp = null;
   let upgradeOnce = null;
+  let staleHuman = null;
   const finish = () => {
     // Human channel, in order: ledger flush, #1351 catch_up, the human-worded
     // upgrade line (at most once per 24h), then the daily offer. One JSON
     // object however many apply (#51).
-    const systemMessage = [flushNotice, catchUp, upgradeOnce, offer].filter(Boolean).join("\n");
+    const systemMessage = [flushNotice, catchUp, staleHuman, upgradeOnce, offer].filter(Boolean).join("\n");
     if (context || systemMessage) {
       process.stdout.write(JSON.stringify({
         ...(context ? { hookSpecificOutput: { hookEventName: "SessionStart", additionalContext: context } } : {}),
@@ -3010,7 +3019,7 @@ async function handleSessionStart() {
     // Stale-hook line: headers first, then the attest body's
     // latestVersion / minGoodVersion. Appended to the upgrade notice when
     // both are present, never replacing it.
-    const staleNotice = staleHookNotice(res, data);
+    const staleNotice = staleHookNotice(res, data, { everySessionIfBelowMin: true });
     // #1351's upgrade_notice (human-worded, ends "/acp-upgrade") supersedes
     // the older model-facing `data.notice` upgrade text per CONTRACT.md §4:
     // when present, it is shown to the human only, at most once per 24h
@@ -3031,6 +3040,13 @@ async function handleSessionStart() {
     upgradeOnce = newUpgrade && shouldNoticeNow({ markerPath: UPGRADE_NOTICE_MARKER, ttlMs: UPGRADE_NOTICE_TTL_MS })
       ? newUpgrade
       : null;
+    // The stale-hook line used to reach the model only (additionalContext),
+    // so a human could sit on an old version for weeks. It now also goes on
+    // the human channel — unless the human-worded upgrade line above already
+    // says "outdated" this session. Below-minimum always shows: it is the
+    // one that means denies may not be enforced.
+    const belowMinLine = typeof staleNotice === "string" && staleNotice.includes("below the minimum supported");
+    if (staleNotice && (belowMinLine || !upgradeOnce)) staleHuman = staleNotice;
   } catch {
     // silent — absence of attestation is visible server-side by design
   } finally {
