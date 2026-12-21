@@ -750,11 +750,18 @@ const NO_ASK_CLIENT = /^cursor$/i.test(process.env.ACP_CLIENT ?? "")
 // to ask, so nothing there is looser than before.
 const IS_QWEN = /^qwen-code$/i.test(process.env.ACP_CLIENT ?? "")
   || /^qwen-code$/i.test(process.env.ACP_HARNESS ?? "");
+// Claude Code started with nobody at the prompt (`claude -p`, SDK, CI, a
+// claude.ai cloud routine). Same list as HEADLESS_ENTRYPOINTS below, which
+// is declared later; kept literal here so this runs at module load. A local
+// "ask" there is answered with nobody watching, so it maps to deny.
+const UNATTENDED_ENTRY = ["sdk-cli", "sdk-ts", "sdk-py", "mcp", "claude-code-github-action", "remote_trigger"]
+  .includes(process.env.CLAUDE_CODE_ENTRYPOINT || "");
 // True when this harness cannot render an "ask": ask maps to deny.
-const CANT_ASK = HARNESS === "codex" || NO_ASK_CLIENT || IS_QWEN;
+const CANT_ASK = HARNESS === "codex" || NO_ASK_CLIENT || IS_QWEN || UNATTENDED_ENTRY;
 // True only for genuine Claude Code (not Codex/Copilot/Qwen/Cursor).
 const IS_CLAUDE_CODE = HARNESS === "claude-code" && !NO_ASK_CLIENT && !IS_QWEN;
 const CANT_ASK_NAME = HARNESS === "codex" ? "Codex"
+  : UNATTENDED_ENTRY && !NO_ASK_CLIENT && !IS_QWEN ? "An unattended Claude Code run"
   : /cursor/i.test(`${process.env.ACP_CLIENT ?? ""} ${process.env.ACP_HARNESS ?? ""}`) ? "Cursor" : "Qwen Code";
 
 // Does this hook process have a controlling terminal? Qwen's payload and env
