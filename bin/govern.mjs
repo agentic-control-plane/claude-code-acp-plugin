@@ -598,7 +598,7 @@ const ACP_GOVERN = ACP_DEV_BASE ?? resolveAcpBase(
 // hook is also installed standalone (~/.acp/govern.mjs) with no plugin.json
 // beside it. Agreement with plugin.json / marketplace.json is enforced by
 // scripts/validate-manifest.mjs and test/plugin-version.test.mjs.
-const PLUGIN_VERSION = "0.36.3";
+const PLUGIN_VERSION = "0.36.4";
 
 // Console base for user-facing deep links (session receipt, #606; enrolment
 // hint). Validated like the gateway bases: a poisoned value would otherwise
@@ -750,11 +750,18 @@ const NO_ASK_CLIENT = /^cursor$/i.test(process.env.ACP_CLIENT ?? "")
 // to ask, so nothing there is looser than before.
 const IS_QWEN = /^qwen-code$/i.test(process.env.ACP_CLIENT ?? "")
   || /^qwen-code$/i.test(process.env.ACP_HARNESS ?? "");
+// Claude Code started with nobody at the prompt (`claude -p`, SDK, CI, a
+// claude.ai cloud routine). Same list as HEADLESS_ENTRYPOINTS below, which
+// is declared later; kept literal here so this runs at module load. A local
+// "ask" there is answered with nobody watching, so it maps to deny.
+const UNATTENDED_ENTRY = ["sdk-cli", "sdk-ts", "sdk-py", "mcp", "claude-code-github-action", "remote_trigger"]
+  .includes(process.env.CLAUDE_CODE_ENTRYPOINT || "");
 // True when this harness cannot render an "ask": ask maps to deny.
-const CANT_ASK = HARNESS === "codex" || NO_ASK_CLIENT || IS_QWEN;
+const CANT_ASK = HARNESS === "codex" || NO_ASK_CLIENT || IS_QWEN || UNATTENDED_ENTRY;
 // True only for genuine Claude Code (not Codex/Copilot/Qwen/Cursor).
 const IS_CLAUDE_CODE = HARNESS === "claude-code" && !NO_ASK_CLIENT && !IS_QWEN;
 const CANT_ASK_NAME = HARNESS === "codex" ? "Codex"
+  : UNATTENDED_ENTRY && !NO_ASK_CLIENT && !IS_QWEN ? "An unattended Claude Code run"
   : /cursor/i.test(`${process.env.ACP_CLIENT ?? ""} ${process.env.ACP_HARNESS ?? ""}`) ? "Cursor" : "Qwen Code";
 
 // Does this hook process have a controlling terminal? Qwen's payload and env
@@ -1678,8 +1685,10 @@ const headers = {
  *   2. headless/programmatic entrypoint or CI env ........ background
  *      (CLAUDE_CODE_ENTRYPOINT: "sdk-cli" is `claude -p`, "sdk-ts"/
  *      "sdk-py" are SDK-driven, "mcp" is `claude mcp serve`,
- *      "claude-code-github-action" is CI — nobody is watching any of
- *      them; "cli", IDE and desktop entrypoints are attended.)
+ *      "claude-code-github-action" is CI, "remote_trigger" is a
+ *      Claude Code cloud routine (scheduled or API-triggered run on
+ *      claude.ai) — nobody is watching any of them; "cli", IDE and
+ *      desktop entrypoints are attended.)
  *   3. Task-spawned subagent (hook input carries agent_id) subagent
  *   4. everything else — a human at a terminal/IDE, including
  *      permission_mode "auto" ........................... interactive
@@ -1688,7 +1697,7 @@ const headers = {
  * (the fail-open tier) LOUDLY — lapse.log line + detectError signal in
  * tier_signals so the server audits the fallback.
  */
-const HEADLESS_ENTRYPOINTS = ["sdk-cli", "sdk-ts", "sdk-py", "mcp", "claude-code-github-action"];
+const HEADLESS_ENTRYPOINTS = ["sdk-cli", "sdk-ts", "sdk-py", "mcp", "claude-code-github-action", "remote_trigger"];
 
 let _tierDetection = null;
 function detectAgentTier() {
@@ -2001,7 +2010,10 @@ async function handlePreToolUse() {
     // Code: omitted when the payload carries no permission_mode. Qwen Code:
     // always sent, false unless qwenAttended says a human can be asked.
     ...(IS_CLAUDE_CODE && typeof input.permission_mode === "string" && input.permission_mode
-      ? { attended: { claim: !/^(dontAsk|bypassPermissions)$/.test(input.permission_mode), source: "permission_mode", mode: input.permission_mode } }
+      // A headless entrypoint has nobody at the prompt whatever the mode
+      // says: a cloud routine runs in "auto" and its dialog is answered
+      // with no human present, so it never claims attended.
+      ? { attended: { claim: !/^(dontAsk|bypassPermissions)$/.test(input.permission_mode) && !HEADLESS_ENTRYPOINTS.includes(process.env.CLAUDE_CODE_ENTRYPOINT || ""), source: "permission_mode", mode: input.permission_mode } }
       : {}),
     ...(qwen ? { attended: qwen.attended } : {}),
     ...(toolContext ? { tool_context: toolContext } : {}),

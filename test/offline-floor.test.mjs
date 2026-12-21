@@ -141,6 +141,29 @@ test("unreachable, interactive: benign allows loudly, destructive asks, hardline
   rmSync(home, { recursive: true, force: true });
 });
 
+test("cloud routine (remote_trigger): offline floors deny instead of asking — nobody is at the prompt", () => {
+  // A claude.ai routine's permission prompt was answered within seconds with
+  // nobody watching (2026-12-19). With no key, or the govern host blocked,
+  // the local floor must not hand it a prompt.
+  for (const env of [
+    { CLAUDE_CODE_ENTRYPOINT: "remote_trigger" },
+    { CLAUDE_CODE_ENTRYPOINT: "remote_trigger", ACP_BEARER_TOKEN: "gsk_test_x", ACP_TEST_DEV_BASE: "1", ACP_GOVERN_BASE: "http://127.0.0.1:9" },
+  ]) {
+    const home = freshHome();
+    const r = hook(home, pre("git push --force origin feat"), env);
+    assert.equal(r.out.hookSpecificOutput.permissionDecision, "deny", JSON.stringify(env));
+    assert.match(r.out.hookSpecificOutput.permissionDecisionReason, /unattended Claude Code run/);
+    rmSync(home, { recursive: true, force: true });
+  }
+});
+
+test("terminal session (entrypoint cli): offline destructive floor still asks", () => {
+  const home = freshHome();
+  const r = hook(home, pre('psql -c "DROP TABLE users"'), { CLAUDE_CODE_ENTRYPOINT: "cli" });
+  assert.equal(r.out.hookSpecificOutput.permissionDecision, "ask");
+  rmSync(home, { recursive: true, force: true });
+});
+
 test("unreachable: an uninstall attempt still asks — the gateway being down is not a bypass (gatewaystack-connect#1229)", () => {
   const home = freshHome();
   const env = { ACP_BEARER_TOKEN: "gsk_test_x", ACP_TEST_DEV_BASE: "1", ACP_GOVERN_BASE: "http://127.0.0.1:9" };
