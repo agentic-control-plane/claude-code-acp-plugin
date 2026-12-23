@@ -136,6 +136,14 @@ unenrolled machine **blocks** each call with the enrollment step instead of
 running it ungoverned with a warning. That is the only thing the flag changes.
 Per-harness recipes: https://agenticcontrolplane.com/docs/enterprise
 
+## Self-check (v0.36.6+)
+
+```bash
+node bin/govern.mjs --self-check
+```
+
+Checks that this copy of the hook and the `decide.mjs` beside it load and give the expected verdicts on a fixed set of calls: one the hardline floor denies, one the destructive floor asks about, one uninstall attempt and one harmless read. The calls are judged, never run. It makes no network request, ignores your key and any installed `~/.acp/decide.mjs`, and writes only to a temp directory it removes. It prints one line with the hook version and the number of checks passed and exits 0, or names each failed check and exits 1. Copies older than 0.36.6 don't know the flag and can exit 0 without checking anything, so look for the `self-check passed` line as well as the exit code.
+
 ## Pause / disable
 
 ```bash
