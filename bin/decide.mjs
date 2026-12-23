@@ -327,6 +327,38 @@ function innerShellCommand(bin, args) {
   return undefined;
 }
 
+/** Join shell line continuations: a backslash right before a newline (LF or
+ *  CRLF) is whitespace to the shell, so the floors read the command that will
+ *  run and not its first line. Left alone, as the shell leaves them: single
+ *  quotes, comments, and an escaped backslash before a newline. A single
+ *  quote that never closes is read as a plain character. Callers drop data
+ *  heredoc bodies first. One pass, linear. */
+function joinContinuations(text) {
+  const s = String(text);
+  if (!/\\\r?\n/.test(s)) return s;
+  let out = "";
+  let quote = null;
+  for (let i = 0; i < s.length; i++) {
+    const ch = s[i];
+    if (ch === "\\") {
+      const width = s[i + 1] === "\n" ? 1 : s[i + 1] === "\r" && s[i + 2] === "\n" ? 2 : 0;
+      if (width) { out += " "; i += width; } else { out += ch + (s[i + 1] ?? ""); i++; }
+      continue;
+    }
+    let end = -1;   // last index of a span copied as it is
+    if (ch === '"') quote = quote ? null : '"';
+    else if (!quote && ch === "'") end = s.indexOf("'", i + 1);
+    else if (!quote && ch === "#" && (i === 0 || /[\s;|&(]/.test(s[i - 1]))) {
+      const nl = s.indexOf("\n", i);
+      end = nl < 0 ? s.length - 1 : nl;
+    }
+    if (end < 0) { out += ch; continue; }
+    out += s.slice(i, end + 1);
+    i = end;
+  }
+  return out;
+}
+
 /** Token floors, per segment, recursing one level into shell -c / eval. */
 function tokenFloorScan(cmd, depth = 0) {
   if (depth > 3) return null;
@@ -336,7 +368,7 @@ function tokenFloorScan(cmd, depth = 0) {
     if (hit) return hit;
     const inner = innerShellCommand(bin, args);
     if (inner) {
-      const h = tokenFloorScan(inner, depth + 1);
+      const h = tokenFloorScan(joinContinuations(inner), depth + 1);
       if (h) return h;
     }
   }
@@ -364,11 +396,14 @@ export function hardlineFloor(toolName, toolInput) {
   // Token floors run per-segment so a catastrophe hidden after `&&`/`;`/`|`
   // (e.g. `echo ok && rm -rf ~`) is still caught, and recurse into
   // `bash -c "…"` / `eval …` so hand-off to another shell can't launder it.
-  const tokenFloor = tokenFloorScan(cmd);
-  if (tokenFloor) return tokenFloor;
-
-  const c = cmd.replace(/\s+/g, " ").trim();
-  for (const [re, why] of REGEX_RULES) if (re.test(c)) return why;
+  // The joined reading is added to the raw one, so it can only add a deny.
+  const joined = joinContinuations(stripDataHeredocs(cmd));
+  for (const text of joined === cmd ? [cmd] : [cmd, joined]) {
+    const tokenFloor = tokenFloorScan(text);
+    if (tokenFloor) return tokenFloor;
+    const c = text.replace(/\s+/g, " ").trim();
+    for (const [re, why] of REGEX_RULES) if (re.test(c)) return why;
+  }
   return null;
 }
 
@@ -660,7 +695,24 @@ function isForcePush(masked) {
   }
   return false;
 }
-const PIPE_TO_SHELL_RE = /\b(?:curl|wget)\b[^|;&\n]*\|\s*(?:sudo\s+(?:-\S+\s+)*)?(?:\S*\/)?(?!ssh\b)[a-z]{0,3}sh\b/;
+
+const DOWNLOADER_RE = /\b(?:curl|wget)\b/;
+const SHELL_AFTER_PIPE_RE = /^\s*(?:sudo\s+(?:-\S+\s+)*)?(?:\S*\/)?(?!ssh\b)[a-z]{0,3}sh\b/;
+const SHELL_AFTER_PIPE_WINDOW = 512;
+
+/** `curl|wget …` in the run that ends at a `|`, and a shell right after it.
+ *  Each run is read once and a bounded window after its pipe, so the scan
+ *  stays linear on a long line. */
+function pipesToShell(masked) {
+  let start = 0;
+  for (const m of masked.matchAll(/[|;&\n]/g)) {
+    const after = m.index + 1;
+    if (m[0] === "|" && DOWNLOADER_RE.test(masked.slice(start, m.index)) &&
+      SHELL_AFTER_PIPE_RE.test(masked.slice(after, after + SHELL_AFTER_PIPE_WINDOW))) return true;
+    start = after;
+  }
+  return false;
+}
 const SHELL_OF_DOWNLOAD_RE = /\b(?!ssh\b)[a-z]{0,3}sh\s+(?:-[a-zA-Z]+\s+)*(?:-c\s+["']?\$\(\s*(?:curl|wget)\b|<\s*<?\s*\(\s*(?:curl|wget)\b)/;
 const TMP_PATH_RE = /^(?:\/tmp|\/private\/tmp|\/var\/folders|\/var\/tmp|\$\{?TMPDIR\}?)(?:\/|$)/;
 
@@ -696,23 +748,26 @@ export function destructiveFloor(toolName, toolInput, context) {
   const input = typeof toolInput === "string" ? safeParse(toolInput) : (toolInput || {});
   const cmd = String(input.command || input.cmd || "");
   if (!cmd) return null;
-  for (const p of sqlPayloads(cmd)) {
+  const joined = joinContinuations(stripDataHeredocs(cmd));
+  const readings = joined === cmd ? [cmd] : [cmd, joined];
+  for (const p of readings.flatMap(sqlPayloads)) {
     const k = sqlStatementKind(p);
     if (k) return `destructive SQL (${k}): ${p.replace(/\s+/g, " ").slice(0, 120)}`;
   }
   // The command, plus every string it hands to another shell (`bash -c …`,
-  // `eval …`), each scanned on its own.
+  // `eval …`), each scanned on its own, as written and with continued lines
+  // joined, so the join can only add an ask.
   const texts = [cmd];
-  for (const seg of splitSegments(cmd)) {
+  for (const seg of readings.flatMap(splitSegments)) {
     const { bin, args } = parseCommand(seg);
     const inner = innerShellCommand(bin, args);
     if (inner) texts.push(inner);
   }
-  for (const t of texts) {
+  for (const t of new Set(texts.flatMap((x) => [x, joinContinuations(stripDataHeredocs(x))]))) {
     const stripped = stripDataHeredocs(t);
     const masked = maskQuotedProse(stripped);
     if (isForcePush(masked)) return "force-pushes over shared git history";
-    if (PIPE_TO_SHELL_RE.test(masked) || SHELL_OF_DOWNLOAD_RE.test(t)) return "pipes a remote download into a shell";
+    if (pipesToShell(masked) || SHELL_OF_DOWNLOAD_RE.test(t)) return "pipes a remote download into a shell";
     const rm = recursiveDeleteOutsideCwd(stripped, context && context.cwd);
     if (rm) return rm;
   }
@@ -856,11 +911,13 @@ export function uninstallFloor(toolName, toolInput) {
   const input = typeof toolInput === "string" ? safeParse(toolInput) : (toolInput || {});
   const cmd = String(input.command || input.cmd || "");
   if (!cmd) return null;
-  const texts = [cmd];
-  for (const seg of splitSegments(cmd)) {
+  const joined = joinContinuations(stripDataHeredocs(cmd));
+  const readings = joined === cmd ? [cmd] : [cmd, joined];
+  const texts = [...readings];
+  for (const seg of readings.flatMap(splitSegments)) {
     const { bin, args } = parseCommand(seg);
     const inner = innerShellCommand(bin, args);
-    if (inner) texts.push(inner);
+    if (inner) texts.push(inner, joinContinuations(inner));
   }
   let m;
   PWSH_COMMAND_RE.lastIndex = 0;

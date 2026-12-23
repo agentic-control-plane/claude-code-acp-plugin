@@ -7,7 +7,7 @@
 import { test } from "node:test";
 import assert from "node:assert/strict";
 import { readFileSync } from "node:fs";
-import { destructiveFloor, sqlPayloads, sqlStatementKind, stripDataHeredocs, decide, hardlineFloor } from "../bin/decide.mjs";
+import { destructiveFloor, sqlPayloads, sqlStatementKind, stripDataHeredocs, decide, hardlineFloor, uninstallFloor } from "../bin/decide.mjs";
 
 const d = (command, cwd) => destructiveFloor("Bash", { command }, { cwd });
 
@@ -59,6 +59,21 @@ test("plain pushes, negated flags and quoted mentions do not ask", () => {
   for (const cmd of forcePush.passed) assert.equal(d(cmd), null, cmd);
 });
 
+test("a command split over lines with a backslash is read as one command", () => {
+  const c = forcePush.continued;
+  for (const [cmd, reason] of [...c.held, ...c.afterComment]) assert.ok(d(cmd)?.includes(reason), `${JSON.stringify(cmd)} -> ${d(cmd)}`);
+  for (const cmd of [...c.passed, ...c.escapedBackslash, ...c.heredoc]) assert.equal(d(cmd), null, JSON.stringify(cmd));
+});
+
+test("the hardline and uninstall floors read a split command too", () => {
+  const hard = (command) => hardlineFloor("Bash", { command });
+  const uninstall = (command) => uninstallFloor("Bash", { command });
+  for (const cmd of ["rm -rf \\\n  ~", "rm \\\r\n  -rf /", "bash -c 'rm -rf \\\n  ~'", "chmod -R 777 \\\n  /"]) assert.notEqual(hard(cmd), null, JSON.stringify(cmd));
+  for (const cmd of ["rm -rf \\\n  ./build", "cat > x.sh <<'EOF'\nrm -rf \\\n  ~\nEOF"]) assert.equal(hard(cmd), null, JSON.stringify(cmd));
+  assert.notEqual(uninstall("rm -rf \\\n  ~/.acp"), null);
+  assert.equal(uninstall("ls \\\n  ~/.acp"), null);
+});
+
 test("the force push check is linear on a 200 KB line", () => {
   const N = 200_000;
   // Best of three, so one GC pause cannot fail the bound; the limit is loose
@@ -75,6 +90,13 @@ test("the force push check is linear on a 200 KB line", () => {
     ["negated lease flags", "git push " + "--no-force-with-lease ".repeat(N / 21)],
     ["one long short-flag bundle", "git push -" + "f".repeat(N) + "1"],
     ["one long refspec", "git push +" + "a".repeat(N) + " x"],
+    ["continued push lines", "git push \\\n".repeat(N / 11)],
+    ["continued download lines", "curl x \\\n".repeat(N / 9)],
+    ["continued delete lines", "rm -rf a \\\n".repeat(N / 11)],
+    ["continued quotes", "echo 'a' \\\n".repeat(N / 11)],
+    ["continued comments", "x \\\n# don't \\\n".repeat(N / 14)],
+    ["download words", "curl ".repeat(N / 5)],
+    ["backslashes", "git push " + "\\".repeat(N) + "\n"],
   ]) {
     const ms = best(cmd);
     assert.ok(ms < 1000, `${name}: ${Math.round(ms)} ms`);
