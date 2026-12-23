@@ -6,6 +6,7 @@
 
 import { test } from "node:test";
 import assert from "node:assert/strict";
+import { readFileSync } from "node:fs";
 import { destructiveFloor, sqlPayloads, sqlStatementKind, stripDataHeredocs, decide, hardlineFloor } from "../bin/decide.mjs";
 
 const d = (command, cwd) => destructiveFloor("Bash", { command }, { cwd });
@@ -48,16 +49,36 @@ test("stripDataHeredocs keeps interpreter bodies, drops data bodies", () => {
   assert.equal(stripDataHeredocs("git status && npm test"), "git status && npm test");
 });
 
-test("force push asks; --force-with-lease and plain push do not", () => {
-  assert.match(d("git push --force origin feat"), /force-push/);
-  assert.match(d("git push -f"), /force-push/);
-  assert.match(d("git push -fu origin HEAD"), /force-push/);
-  assert.match(d("git push origin +feat:feat"), /force-push/);
-  assert.match(d("cd /x && git push --force origin feat"), /force-push/);
-  assert.equal(d("git push --force-with-lease origin main"), null);
-  assert.equal(d("git push --force-if-includes origin main"), null);
-  assert.equal(d("git push origin main"), null);
-  assert.equal(d("git commit -m 'never force push'"), null);
+const forcePush = JSON.parse(readFileSync(new URL("./fixtures/force-push-cases.json", import.meta.url), "utf8"));
+
+test("every force push spelling asks, the lease forms included", () => {
+  for (const cmd of forcePush.held) assert.equal(d(cmd), "force-pushes over shared git history", cmd);
+});
+
+test("plain pushes, negated flags and quoted mentions do not ask", () => {
+  for (const cmd of forcePush.passed) assert.equal(d(cmd), null, cmd);
+});
+
+test("the force push check is linear on a 200 KB line", () => {
+  const N = 200_000;
+  // Best of three, so one GC pause cannot fail the bound; the limit is loose
+  // for shared CI runners, and a quadratic scan takes far longer than it.
+  const best = (cmd) => Math.min(...[0, 1, 2].map(() => {
+    const t = performance.now();
+    d(cmd);
+    return performance.now() - t;
+  }));
+  for (const [name, cmd] of [
+    ["push words", "git " + "push ".repeat(N / 5)],
+    ["git words", "git ".repeat(N / 4)],
+    ["git push words", "git push ".repeat(N / 9)],
+    ["negated lease flags", "git push " + "--no-force-with-lease ".repeat(N / 21)],
+    ["one long short-flag bundle", "git push -" + "f".repeat(N) + "1"],
+    ["one long refspec", "git push +" + "a".repeat(N) + " x"],
+  ]) {
+    const ms = best(cmd);
+    assert.ok(ms < 1000, `${name}: ${Math.round(ms)} ms`);
+  }
 });
 
 test("pipe-to-shell asks, including sudo and $(curl) spellings", () => {

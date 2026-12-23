@@ -303,7 +303,7 @@ function rmForceFloor(bin, args) {
 }
 
 // Force-push is not on this floor (decided 2026-09-23): it is an ask
-// on every surface, via FORCE_PUSH_RE in the destructive floor, so the same
+// on every surface, via isForcePush in the destructive floor, so the same
 // push behaves the same locally and on the gateway.
 
 // Shells whose `-c <string>` argument is itself a command line: recurse the
@@ -640,8 +640,26 @@ export function sqlPayloads(cmd) {
   return out.map((x) => x.trim()).filter(Boolean);
 }
 
-// `+main` forces as surely as `+main:main`.
-const FORCE_PUSH_RE = /\bgit\b[^|;&\n]*\bpush\b[^|;&\n]*(?:\s--force(?!-with-lease|-if-includes)\b|\s-[a-eg-zA-Z]*f[a-zA-Z]*(?=\s|$)|\s\+[^\s:]+(?::|(?=\s|$)))/;
+// Every force spelling is held. The lease forms replace what was on the
+// branch just as the plain flag does; a lease only refuses when the remote
+// moved since the last fetch. Git's negated forms start with `--no-` and
+// match no alternative. `+main` forces as surely as `+main:main`.
+const FORCE_FLAG_RE = /\s(?:--force\b|-[a-eg-zA-Z]*f[a-zA-Z]*(?=\s|$)|\+[^\s:]+(?::|(?=\s|$)))/;
+
+/** `git … push … <force flag>` inside one run between `| ; &` and newlines.
+ *  The first `git` and the first `push` after it leave the most text for the
+ *  flag, so one probe per run decides it and the scan stays linear. */
+function isForcePush(masked) {
+  for (const run of masked.split(/[|;&\n]/)) {
+    const g = /\bgit\b/.exec(run);
+    if (!g) continue;
+    const push = /\bpush\b/g;
+    push.lastIndex = g.index + 3;
+    const p = push.exec(run);
+    if (p && FORCE_FLAG_RE.test(run.slice(p.index + 4))) return true;
+  }
+  return false;
+}
 const PIPE_TO_SHELL_RE = /\b(?:curl|wget)\b[^|;&\n]*\|\s*(?:sudo\s+(?:-\S+\s+)*)?(?:\S*\/)?(?!ssh\b)[a-z]{0,3}sh\b/;
 const SHELL_OF_DOWNLOAD_RE = /\b(?!ssh\b)[a-z]{0,3}sh\s+(?:-[a-zA-Z]+\s+)*(?:-c\s+["']?\$\(\s*(?:curl|wget)\b|<\s*<?\s*\(\s*(?:curl|wget)\b)/;
 const TMP_PATH_RE = /^(?:\/tmp|\/private\/tmp|\/var\/folders|\/var\/tmp|\$\{?TMPDIR\}?)(?:\/|$)/;
@@ -693,7 +711,7 @@ export function destructiveFloor(toolName, toolInput, context) {
   for (const t of texts) {
     const stripped = stripDataHeredocs(t);
     const masked = maskQuotedProse(stripped);
-    if (FORCE_PUSH_RE.test(masked)) return "force-pushes over shared git history";
+    if (isForcePush(masked)) return "force-pushes over shared git history";
     if (PIPE_TO_SHELL_RE.test(masked) || SHELL_OF_DOWNLOAD_RE.test(t)) return "pipes a remote download into a shell";
     const rm = recursiveDeleteOutsideCwd(stripped, context && context.cwd);
     if (rm) return rm;
