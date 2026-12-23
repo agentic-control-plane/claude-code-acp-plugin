@@ -86,7 +86,7 @@ export function viaServer(server, port = server.port) {
  * `pair` ({ hook, engine } bytes) replaces the generated hook and engine of
  * the stable channel; `canary` adds a canary channel at that version.
  */
-export function publish(server, key, { serial = 1, paused = false, revoked = [], version = "1.1.0", percent = 100, mode = "pass", canary = null, pair = null } = {}) {
+export function publish(server, key, { serial = 1, paused = false, revoked = [], version = "1.1.0", percent = 100, mode = "pass", canary = null, pair = null, expires = new Date(Date.now() + 30 * 24 * 60 * 60_000).toISOString() } = {}) {
   const filesFor = (v, hook, engine) => {
     server.set(`/releases/files/${v}/decide.mjs`, engine);
     server.set(`/releases/files/${v}/govern.mjs`, hook);
@@ -96,7 +96,7 @@ export function publish(server, key, { serial = 1, paused = false, revoked = [],
     ];
   };
   const manifest = {
-    serial, paused, revoked,
+    serial, expires, paused, revoked,
     channels: {
       stable: { version, rollout_percent: percent, files: filesFor(version, pair?.hook ?? fakeHook(version, mode), pair?.engine ?? fakeEngine(version)) },
     },

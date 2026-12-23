@@ -19,7 +19,8 @@
 //   2. GETs the release list and its signature from the fixed address below,
 //      and checks the Ed25519 signature over the exact bytes received against
 //      TRUSTED_KEYS. Nothing in the list is read before that passes.
-//   3. Refuses a list whose `serial` is below the highest one accepted so far.
+//   3. Refuses a list that is past its `expires` time or carries none, and a
+//      list whose `serial` is below the highest one accepted so far.
 //   4. Decides whether this machine moves: `paused` (no switch of any kind),
 //      `revoked`, `rollout_percent` against this machine's own random bucket,
 //      channel.
@@ -27,9 +28,10 @@
 //      compares each sha256 with the list, and runs
 //      `node <new>/govern.mjs --self-check` there (10 second limit).
 //   6. Keeps the installed pair under ~/.acp/versions/previous/, then writes
-//      the engine first and the hook second, each as a temp file in ~/.acp
-//      renamed over the target. The hook is a new process for every tool
-//      call, so the next call runs the new pair.
+//      both files as temp files in ~/.acp, and only when both are complete
+//      renames them over the targets, engine first and hook second. The hook
+//      is a new process for every tool call, so the next call runs the new
+//      pair.
 //   7. Runs the self-check once more on the installed path, and puts the kept
 //      pair back if it fails.
 //
@@ -73,9 +75,27 @@ const SIG_MAX_BYTES = 4096;
 const FILE_MAX_BYTES = 8 * 1024 * 1024;
 const SMALL_FILE_MAX_BYTES = 64 * 1024;
 
+// A temp file of the pair in ~/.acp this old was left by a run that was killed.
+const TMP_STALE_MS = 60 * 60_000;
+const PAIR_TMP_NAME = /^(?:decide|govern)\.mjs\.[0-9]+\.[0-9a-f]{12}\.tmp$/;
+
+const EXPIRES_SHAPE = /^\d{4}-\d\d-\d\dT\d\d:\d\d:\d\d(?:\.\d{3})?Z$/;
 const VERSION_SHAPE = /^\d{1,5}\.\d{1,5}\.\d{1,5}$/;
 const VERSION_IN_HOOK = /PLUGIN_VERSION = "(\d{1,5}\.\d{1,5}\.\d{1,5})"/;
 const ED25519_SPKI_PREFIX = Buffer.from("302a300506032b6570032100", "hex");
+
+// The Ed25519 public keys of small order, as encoded with the top (sign) bit
+// cleared: the same list libsodium refuses. Anyone can write a signature that
+// verifies under one of these, without a private key.
+const LOW_ORDER_KEYS = new Set([
+  "0000000000000000000000000000000000000000000000000000000000000000", // y = 0, order 4
+  "0100000000000000000000000000000000000000000000000000000000000000", // y = 1, the identity
+  "26e8958fc2b227b045c3f489f2ef98f0d5dfac05d3c63339b13802886d53fc05", // order 8
+  "c7176a703d4dd84fba3c0b760d10670f2a2053fa2c39ccc64ec7fd7792ac037a", // order 8
+  "ecffffffffffffffffffffffffffffffffffffffffffffffffffffffffffff7f", // y = p - 1, order 2
+  "edffffffffffffffffffffffffffffffffffffffffffffffffffffffffffff7f", // y = p, non-canonical 0
+  "eeffffffffffffffffffffffffffffffffffffffffffffffffffffffffffff7f", // y = p + 1, non-canonical 1
+]);
 
 const isObject = (v) => typeof v === "object" && v !== null && !Array.isArray(v);
 const isVersion = (v) => typeof v === "string" && VERSION_SHAPE.test(v);
@@ -132,23 +152,87 @@ function readRegular(path, maxBytes = FILE_MAX_BYTES) {
   return readFileSync(path);
 }
 
-// Writes a temp file beside the target and renames it over the target, so
-// the target is always a whole old file or a whole new one.
-function atomicWrite(target, bytes, mode) {
+// Writes a complete temp file beside the target and returns its path. Leaves
+// nothing behind when it throws.
+function writeTemp(target, bytes, mode) {
   const tmp = `${target}.${process.pid}.${randomBytes(6).toString("hex")}.tmp`;
   let fd = null;
   try {
     fd = openSync(tmp, constants.O_WRONLY | constants.O_CREAT | constants.O_EXCL, mode);
     try { fchmodSync(fd, mode); } catch { /* best-effort */ }
     writeFileSync(fd, bytes);
-    try { fsyncSync(fd); } catch { /* best-effort */ }
+    try { fsyncSync(fd); } catch (e) {
+      // A full or failing disk can report the lost write only here. Anything
+      // else means this file system has no fsync.
+      if (["ENOSPC", "EDQUOT", "EIO"].includes(e?.code)) throw e;
+    }
     closeSync(fd);
     fd = null;
-    renameSync(tmp, target);
+    return tmp;
   } catch (e) {
     if (fd !== null) try { closeSync(fd); } catch { /* already closed */ }
     try { unlinkSync(tmp); } catch { /* never created */ }
     throw e;
+  }
+}
+
+// Writes a temp file beside the target and renames it over the target, so
+// the target is always a whole old file or a whole new one.
+function atomicWrite(target, bytes, mode) {
+  const tmp = writeTemp(target, bytes, mode);
+  try { renameSync(tmp, target); } catch (e) {
+    try { unlinkSync(tmp); } catch { /* already gone */ }
+    throw e;
+  }
+}
+
+// Puts a pair in place: `pair[name]` is { bytes, mode }, with bytes null for a
+// file that must not be there. Both temp files are complete before the first
+// target is touched, so a full disk cannot leave one new file beside one old
+// one. An error thrown after a target was touched carries `touched: true`:
+// only then is there anything to undo.
+function writePair(paths, pair) {
+  const temps = {};
+  let touched = false;
+  try {
+    for (const name of DESTS) {
+      if (pair[name].bytes !== null) temps[name] = writeTemp(paths.p.join(paths.dir, name), pair[name].bytes, pair[name].mode);
+    }
+    for (const name of DESTS) {
+      const target = paths.p.join(paths.dir, name);
+      if (temps[name]) {
+        renameSync(temps[name], target);
+        delete temps[name];
+        touched = true;
+      } else {
+        try {
+          unlinkSync(target);
+          touched = true;
+        } catch (e) {
+          if (e?.code !== "ENOENT") throw e;
+        }
+      }
+    }
+  } catch (e) {
+    for (const tmp of Object.values(temps)) try { unlinkSync(tmp); } catch { /* already gone */ }
+    throw Object.assign(new Error(e?.message ?? "could not write the pair"), { touched });
+  }
+}
+
+// Removes temp files of the pair that a killed run left in ~/.acp. Only a name
+// writeTemp() gives them, only a regular file, only when older than
+// TMP_STALE_MS. Best-effort: a leftover does no harm.
+function sweepPairTemps(ctx) {
+  const { paths } = ctx;
+  let names;
+  try { names = readdirSync(paths.dir); } catch { return; }
+  for (const name of names) {
+    if (!PAIR_TMP_NAME.test(name)) continue;
+    try {
+      const path = paths.p.join(paths.dir, name);
+      const st = lstatSync(path);
+      if (st.isFile() && ctx.now() - st.mtimeMs > TMP_STALE_MS) unlinkSync(path);
+    } catch { /* next run */ }
   }
 }
 
@@ -332,12 +416,18 @@ function releaseLock(ctx) {
 
 // ---- the release list ------------------------------------------------------
 
+// The key object for one TRUSTED_KEYS entry, or null when the entry is not a
+// usable Ed25519 key. A key of small order is not usable (see LOW_ORDER_KEYS).
 function keyObject(text) {
   try {
     const raw = Buffer.from(String(text), "base64");
     const der = raw.length === 32 ? Buffer.concat([ED25519_SPKI_PREFIX, raw]) : raw;
     const key = createPublicKey({ key: der, format: "der", type: "spki" });
-    return key.asymmetricKeyType === "ed25519" ? key : null;
+    if (key.asymmetricKeyType !== "ed25519") return null;
+    // Read back from the key object, so both input forms are checked alike.
+    const point = Buffer.from(key.export({ format: "der", type: "spki" }).subarray(-32));
+    point[31] &= 0x7f;
+    return LOW_ORDER_KEYS.has(point.toString("hex")) ? null : key;
   } catch {
     return null;
   }
@@ -374,7 +464,32 @@ function parseChannel(c) {
   return { version: c.version, percent, files };
 }
 
-// { serial, paused, revoked, channels } or null when the list is not usable.
+// Why the list's `expires` refuses it at local time `now`, or null when it
+// does not. `expires` is a UTC time such as "2027-03-31T00:00:00Z". It limits
+// how long an old signed list can be served to hide a newer one (a fix, a
+// pause or a revocation) from a machine.
+//
+// The local clock is taken as it is, with no allowance and no correction:
+//   - Clock ahead: a good list can look expired. It is refused, the machine
+//     stays on the version it has, and the log line gives both times so the
+//     clock can be seen to be wrong. Updating starts again once it is right.
+//   - Clock behind: an expired list can look current. It is accepted, which is
+//     no worse than having no `expires`: the signature still holds, and
+//     `serial` still refuses anything older than this machine has seen.
+// No other source of time is used. The answer's own Date header comes from
+// whoever serves the list, and that is who `expires` guards against.
+function expiryProblem(expires, now) {
+  const at = typeof expires === "string" && EXPIRES_SHAPE.test(expires) ? Date.parse(expires) : NaN;
+  // Compared with the text again: a parser may roll 30 February into March.
+  if (!Number.isFinite(at) || new Date(at).toISOString().slice(0, 19) !== expires.slice(0, 19)) {
+    return { result: "no_valid_expiry", detail: "the release list carries no valid expires time" };
+  }
+  if (now < at) return null;
+  return { result: "list_expired", detail: `the release list expired at ${expires}; this machine's clock says ${new Date(now).toISOString()}` };
+}
+
+// { serial, expires, paused, revoked, channels } or null when the list is not
+// usable. `expires` is passed on as found, for expiryProblem().
 function parseManifest(bytes) {
   let m;
   try { m = JSON.parse(bytes.toString("utf8")); } catch { return null; }
@@ -390,7 +505,7 @@ function parseManifest(bytes) {
     if (!channels[name]) return null;
   }
   if (!channels.stable) return null;
-  return { serial: m.serial, paused: m.paused === true, revoked, channels };
+  return { serial: m.serial, expires: m.expires, paused: m.paused === true, revoked, channels };
 }
 
 // ---- network ---------------------------------------------------------------
@@ -408,7 +523,7 @@ async function networkFetch(ctx) {
   try {
     const mod = await import(spec);
     if (typeof mod.acpFetch === "function") {
-      return (url, init, budgetMs) => mod.acpFetch(url, init, { dir: ctx.paths.dir, env: ctx.env, budgetMs });
+      return (url, init, budgetMs, maxBytes) => mod.acpFetch(url, init, { dir: ctx.paths.dir, env: ctx.env, budgetMs, maxBytes });
     }
   } catch { /* none to load */ }
   ctx.direct = true;
@@ -418,12 +533,14 @@ async function networkFetch(ctx) {
 const netWhy = (e) => (e?.name === "AbortError" || e?.name === "TimeoutError" ? "timed out" : e?.cause?.code || e?.message || "error");
 
 // One GET. { bytes } on a 200 within the size limit, else { why }. A redirect
-// is not followed. Throws when the request itself fails.
+// is not followed. Throws when the request itself fails. The limit is applied
+// here to a body that arrives as a stream, and passed on for the proxy route,
+// which reads the whole body before it answers.
 async function getBytes(ctx, url, maxBytes, timeoutMs) {
   const ctl = new AbortController();
   const timer = setTimeout(() => ctl.abort(), timeoutMs);
   try {
-    const res = await ctx.fetch(url, { method: "GET", redirect: "manual", signal: ctl.signal }, timeoutMs);
+    const res = await ctx.fetch(url, { method: "GET", redirect: "manual", signal: ctl.signal }, timeoutMs, maxBytes);
     const drop = async (why) => {
       try { await res.body?.cancel(); } catch { /* nothing left to stop */ }
       return { why };
@@ -530,6 +647,9 @@ function ensureVersionsDir(paths) {
 // its record ({ version, files, modes, keptAt }) and the directory the pair
 // kept before now sits in (null when there was none). The caller removes
 // `older` once the switch holds, or hands it to unkeep() when it does not.
+// Throws with `changed: true` when the hook being copied is no longer
+// `version` (an installer takes no lock), so a kept pair never carries the
+// wrong version.
 function keepPrevious(ctx, version) {
   const { paths } = ctx;
   const { p } = paths;
@@ -540,6 +660,9 @@ function keepPrevious(ctx, version) {
     for (const name of DESTS) {
       const src = p.join(paths.dir, name);
       const bytes = readRegular(src);
+      if (name === "govern.mjs" && bytes?.toString("utf8").match(VERSION_IN_HOOK)?.[1] !== version) {
+        throw Object.assign(new Error(`the installed hook is no longer ${version}`), { changed: true });
+      }
       meta.files[name] = bytes !== null;
       if (bytes === null) continue;
       meta.modes[name] = lstatSync(src).mode & 0o777;
@@ -584,21 +707,13 @@ const modeOf = (meta, name) => (Number.isInteger(meta.modes?.[name]) ? meta.mode
 // pair was kept is removed again. Reads everything before it writes anything.
 function restorePrevious(ctx, meta) {
   const { paths } = ctx;
-  const kept = {};
+  const pair = {};
   for (const name of DESTS) {
-    if (meta.files[name] !== true) continue;
-    kept[name] = readRegular(paths.p.join(paths.previous, name));
-    if (kept[name] === null) throw new Error(`kept ${name} is missing`);
+    const bytes = meta.files[name] === true ? readRegular(paths.p.join(paths.previous, name)) : null;
+    if (bytes === null && meta.files[name] === true) throw new Error(`kept ${name} is missing`);
+    pair[name] = { bytes, mode: modeOf(meta, name) };
   }
-  for (const name of DESTS) {
-    const target = paths.p.join(paths.dir, name);
-    if (kept[name]) atomicWrite(target, kept[name], modeOf(meta, name));
-    else {
-      try { unlinkSync(target); } catch (e) {
-        if (e?.code !== "ENOENT") throw e;
-      }
-    }
-  }
+  writePair(paths, pair);
 }
 
 function putBack(ctx, meta) {
@@ -629,22 +744,14 @@ async function switchToKept(ctx, meta) {
   }
   const undo = () => {
     try {
-      for (const name of DESTS) {
-        const target = paths.p.join(paths.dir, name);
-        if (was[name].bytes !== null) atomicWrite(target, was[name].bytes, was[name].mode);
-        else {
-          try { unlinkSync(target); } catch (e) {
-            if (e?.code !== "ENOENT") throw e;
-          }
-        }
-      }
+      writePair(paths, was);
       return true;
     } catch {
       return false;
     }
   };
   try { restorePrevious(ctx, meta); } catch (e) {
-    return { ok: false, why: e?.message ?? "could not write the kept pair", undone: undo() };
+    return { ok: false, why: e?.message ?? "could not write the kept pair", undone: e?.touched ? undo() : true };
   }
   const after = await selfCheck(ctx, paths.hook, paths.dir);
   if (after.ok) return { ok: true };
@@ -692,12 +799,13 @@ async function install(ctx, { installed, channel, state, end }) {
     let kept;
     let older;
     try { ({ meta: kept, older } = keepPrevious(ctx, installed.version)); } catch (e) {
+      if (e?.changed) return end("installed_changed", { detail: e.message });
       return end("unwritable", { detail: `could not keep the installed pair (${e?.message})` });
     }
     try {
-      for (const name of DESTS) atomicWrite(p.join(paths.dir, name), bytes[name], modeOf(kept, name));
+      writePair(paths, Object.fromEntries(DESTS.map((name) => [name, { bytes: bytes[name], mode: modeOf(kept, name) }])));
     } catch (e) {
-      const restored = putBack(ctx, kept);
+      const restored = e?.touched ? putBack(ctx, kept) : true;
       if (restored) unkeep(paths, older);
       return end(restored ? "switch_failed" : "rollback_failed", { detail: e?.message });
     }
@@ -752,6 +860,7 @@ async function restoreForRevoked(ctx, revoked, from) {
 async function autoRunLocked(ctx, installed, config, end) {
   const { paths } = ctx;
   const from = installed.version;
+  sweepPairTemps(ctx);
   try { ensureVersionsDir(paths); } catch (e) {
     return end("unwritable", { detail: e?.message });
   }
@@ -770,6 +879,8 @@ async function autoRunLocked(ctx, installed, config, end) {
   if (!signedBy(list.bytes, sig.bytes, ctx.keys)) return end("bad_signature");
   const manifest = parseManifest(list.bytes);
   if (!manifest) return end("bad_manifest");
+  const expiry = expiryProblem(manifest.expires, ctx.now());
+  if (expiry) return end(expiry.result, { detail: expiry.detail });
 
   const state = readState(paths);
   if (state.serial !== undefined && manifest.serial < state.serial) {
@@ -810,9 +921,8 @@ async function autoRunLocked(ctx, installed, config, end) {
 
 async function autoRun(ctx) {
   const { paths } = ctx;
-  const installed = readInstalled(paths);
-  const from = installed.version;
-  const end = (result, extra = {}) => finish(ctx, { from, to: null, result, ...extra });
+  let installed = readInstalled(paths);
+  const end = (result, extra = {}) => finish(ctx, { from: installed.version, to: null, result, ...extra });
   if (!ctx.keys.length) return end("not_set_up");
   const config = readConfig(paths);
   if (!config) {
@@ -823,10 +933,13 @@ async function autoRun(ctx) {
   const setBy = (key) => (config.from[key] === "machine" ? { detail: `set in ${paths.machineConfig}` } : {});
   if (!config.auto) return end("auto_off", setBy("auto"));
   if (config.pin) return end("pinned", { to: config.pin, ...setBy("pin") });
-  if (!from) return end("not_installed", { detail: installed.why });
+  if (!installed.version) return end("not_installed", { detail: installed.why });
   const lock = acquireLock(ctx);
   if (lock !== "held") return end(lock === "busy" ? "locked" : "unwritable");
   try {
+    // Read again under the lock: another run may have switched the pair since.
+    installed = readInstalled(paths);
+    if (!installed.version) return end("not_installed", { detail: installed.why });
     return await autoRunLocked(ctx, installed, config, end);
   } catch (e) {
     return end("error", { detail: e?.message });
@@ -837,7 +950,7 @@ async function autoRun(ctx) {
 
 async function rollback(ctx) {
   const { paths } = ctx;
-  const from = readInstalled(paths).version;
+  let from = readInstalled(paths).version;
   const end = (result, text, extra = {}, code = 1) => {
     ctx.out(text);
     return finish(ctx, { from, to: null, result, ...extra }, code);
@@ -847,6 +960,7 @@ async function rollback(ctx) {
     return end(lock === "busy" ? "locked" : "unwritable", lock === "busy" ? "Another updater run is in progress. Nothing changed." : "~/.acp is not writable. Nothing changed.");
   }
   try {
+    from = readInstalled(paths).version; // again, now that no other run can switch it
     const meta = readPrevious(paths);
     if (!meta) return end("no_previous", "No previous version is kept. Nothing changed.");
     const to = meta.version;

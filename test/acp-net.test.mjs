@@ -54,7 +54,18 @@ test("the module exports the seven functions", () => {
   }
 });
 
-test("the copy inlined in govern.mjs is the lib module with its header comment and imports dropped and `export ` removed", () => {
+// Whole lines the lib has and the hook's copy does not: the response size
+// limit, which only the updater passes. Listed here in full, so nothing else
+// can differ between the two copies by carrying the mark.
+const LIB_ONLY = [
+  "      let left = route.maxBytes ?? Infinity; // acp-net:lib-only",
+  "      const tooLarge = () => { req.destroy(); finish(reject, new Error(`response from ${route.host} is larger than ${route.maxBytes} bytes`)); }; // acp-net:lib-only",
+  "      if (Number(res.headers[\"content-length\"]) > left) tooLarge(); // acp-net:lib-only",
+  "      res.on(\"data\", (c) => { left -= c.length; if (left < 0) { chunks.length = 0; tooLarge(); } }); // acp-net:lib-only",
+  "  if (Number(opts?.maxBytes) > 0) route = { ...route, maxBytes: Number(opts.maxBytes) }; // acp-net:lib-only",
+];
+
+test("the copy inlined in govern.mjs is the lib module with its header comment, imports and the listed lib-only lines dropped and `export ` removed", () => {
   const libSrc = readFileSync(LIB, "utf8");
   const inlinedSrc = block(readFileSync(GOVERN, "utf8"));
   assert.ok(inlinedSrc.length > 2000, "markers found in govern.mjs");
@@ -64,7 +75,53 @@ test("the copy inlined in govern.mjs is the lib module with its header comment a
     assert.ok(line === "" || line.startsWith("//") || /^import \{[^}]*\} from "(fs|os|path)";$/.test(line), `unexpected line before the block: ${line}`);
   }
   assert.equal(libSrc.slice(libSrc.indexOf(END) + END.length).trim(), "", "nothing after the block");
-  assert.equal(inlinedSrc, block(libSrc).replaceAll("export ", ""));
+  const lines = block(libSrc).split("\n");
+  const marked = (line) => line.includes("acp-net:lib-only");
+  assert.deepEqual(lines.filter(marked), LIB_ONLY);
+  assert.equal(inlinedSrc, lines.filter((line) => !marked(line)).join("\n").replaceAll("export ", ""));
+});
+
+test("maxBytes: an answer over the limit is refused, by its content-length or as it arrives; at the limit, or with no maxBytes, it is returned whole", needsTls, async () => {
+  const raw = "x".repeat(300_000);
+  for (const headers of [{ "content-length": String(raw.length) }, { "transfer-encoding": "chunked" }]) {
+    await withStubs(() => ({ status: 200, raw, headers }), async (gateway, proxy) => {
+      const url = `${gateway.base}/releases/file`;
+      const init = { method: "GET" };
+      for (const config of [{ proxy: proxy.url, caFile: CERT }, { proxy: null, caFile: CERT }]) {
+        const opts = { env: {}, dir: netDir(config) };
+        await assert.rejects(acpFetch(url, init, { ...opts, maxBytes: raw.length - 1 }), /response from localhost is larger than 299999 bytes/);
+        assert.equal((await (await acpFetch(url, init, { ...opts, maxBytes: raw.length })).text()).length, raw.length);
+        assert.equal((await (await acpFetch(url, init, opts)).text()).length, raw.length);
+      }
+    });
+  }
+});
+
+test("maxBytes: an answer that never ends is cut off at the limit", { ...needsTls, timeout: 15000 }, async () => {
+  const { createServer } = await import("node:https");
+  const { KEY } = await import("./_net-stubs.mjs");
+  let sent = 0;
+  let closed;
+  const gone = new Promise((r) => { closed = r; });
+  const server = createServer({ cert: readFileSync(CERT), key: readFileSync(KEY) }, (req, res) => {
+    const piece = Buffer.alloc(16 * 1024);
+    const more = () => { while (!res.destroyed && res.write(piece)) sent += piece.length; };
+    res.on("drain", more);
+    res.on("close", closed);
+    more();
+  });
+  await new Promise((r) => server.listen(0, "127.0.0.1", r));
+  try {
+    const dir = netDir({ proxy: null, caFile: CERT });
+    await assert.rejects(
+      acpFetch(`https://localhost:${server.address().port}/endless`, { method: "GET" }, { env: {}, dir, maxBytes: 100_000 }),
+      /larger than 100000 bytes/);
+    await gone; // the connection was closed, not left running
+    assert.ok(sent < 50 * 1024 * 1024, `${sent} bytes were sent`);
+  } finally {
+    server.closeAllConnections?.();
+    server.close();
+  }
 });
 
 test("1. proxy and caFile from network.json: the request crosses the tunnel intact", needsTls, async () => {

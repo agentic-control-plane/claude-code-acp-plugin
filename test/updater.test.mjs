@@ -11,6 +11,7 @@ import assert from "node:assert/strict";
 import fs, { existsSync, mkdirSync, mkdtempSync, readFileSync, readdirSync, rmSync, statSync, writeFileSync } from "node:fs";
 import { syncBuiltinESMExports } from "node:module";
 import { spawnSync } from "node:child_process";
+import { createPublicKey, verify } from "node:crypto";
 import { tmpdir } from "node:os";
 import { basename, dirname, join } from "node:path";
 import { fileURLToPath, pathToFileURL } from "node:url";
@@ -238,6 +239,227 @@ test("the signature covers the exact bytes: the same list re-serialised is refus
   assert.equal((await ctx.run()).result, "bad_signature");
   assert.deepEqual(ctx.fileGets(), []);
   assertOn(ctx, "1.0.0");
+});
+
+// The Ed25519 keys of small order, by their y coordinate. 2^255 - 19 is p.
+const P = 2n ** 255n - 19n;
+const mod = (n) => ((n % P) + P) % P;
+function power(base, exponent) {
+  let out = 1n;
+  for (let b = mod(base), e = exponent; e > 0n; e >>= 1n, b = mod(b * b)) if (e & 1n) out = mod(out * b);
+  return out;
+}
+const Y8 = BigInt(`0x${Buffer.from("26e8958fc2b227b045c3f489f2ef98f0d5dfac05d3c63339b13802886d53fc05", "hex").reverse().toString("hex")}`);
+const LOW_ORDER_Y = [0n, 1n, Y8, P - Y8, P - 1n, P, P + 1n];
+function encode(y, sign = 0) {
+  const raw = Buffer.from(y.toString(16).padStart(64, "0"), "hex").reverse();
+  raw[31] |= sign << 7;
+  return raw;
+}
+const LOW_ORDER_KEYS = LOW_ORDER_Y.flatMap((y) => [encode(y), encode(y, 1)]);
+const spki = (raw) => Buffer.concat([Buffer.from("302a300506032b6570032100", "hex"), raw]);
+// R is the identity and S is zero: made without any private key.
+const FORGED = Buffer.concat([Buffer.from([1]), Buffer.alloc(63)]);
+
+test("a trusted key of small order is no key: updates are not set up", async (t) => {
+  // The one constant above is checked: doubling its point gives y = 0, a
+  // point of order 4, so the point has order 8.
+  const d = mod(-121665n * power(121666n, P - 2n));
+  const y2 = mod(Y8 * Y8);
+  assert.equal(mod((y2 - 1n) * power(mod(d * y2 + 1n), P - 2n)), mod(-y2));
+
+  const ctx = await setup(t);
+  publish(ctx.server, KEY);
+  assert.equal(LOW_ORDER_KEYS[0].toString("hex"), "00".repeat(32), "the all-zero key is in the list");
+  assert.equal(LOW_ORDER_KEYS[2].toString("hex"), `01${"00".repeat(31)}`, "the identity is in the list");
+  for (const raw of LOW_ORDER_KEYS) {
+    for (const form of [raw, spki(raw)]) {
+      const r = await ctx.run(["--auto-run"], { trustedKeys: [form.toString("base64")] });
+      assert.deepEqual({ code: r.code, result: r.result }, { code: 0, result: "not_set_up" }, raw.toString("hex"));
+    }
+  }
+  await ctx.run(["--status"], { trustedKeys: [LOW_ORDER_KEYS[0].toString("base64")] });
+  assert.match(ctx.printed.at(-1), /^Updates are not set up/);
+  assert.deepEqual(ctx.server.requests, []);
+  assertOn(ctx, "1.0.0");
+
+  // A real key is taken in both forms.
+  const raw = Buffer.from(KEY.publicKey, "base64").subarray(-32).toString("base64");
+  assert.equal((await ctx.run(["--auto-run"], { trustedKeys: [raw] })).result, "updated");
+});
+
+test("a signature forged for a key of small order is never accepted, over many lists", async (t) => {
+  const ctx = await setup(t);
+  // Beside a real key, so that the run reaches the signature check.
+  const trustedKeys = [...LOW_ORDER_KEYS.map((raw) => raw.toString("base64")), KEY.publicKey];
+  const zero = createPublicKey({ key: spki(LOW_ORDER_KEYS[0]), format: "der", type: "spki" });
+  let wouldPass = 0;
+  for (let serial = 1; serial <= 64; serial++) {
+    const manifest = publish(ctx.server, KEY, { serial });
+    if (verify(null, Buffer.from(JSON.stringify(manifest)), zero, FORGED)) wouldPass++;
+    ctx.server.set("/releases/manifest.json.sig", FORGED.toString("base64"));
+    assert.equal((await ctx.run(["--auto-run"], { trustedKeys })).result, "bad_signature", `serial ${serial}`);
+  }
+  t.diagnostic(`node:crypto alone accepts the forgery for the all-zero key on ${wouldPass} of 64 lists`);
+  assert.deepEqual(ctx.fileGets(), []);
+  assertOn(ctx, "1.0.0");
+});
+
+test("expires: a list at or past its time is refused with list_expired, and records nothing", async (t) => {
+  const ctx = await setup(t);
+  const at = Date.parse("2027-03-31T00:00:00Z");
+  publish(ctx.server, KEY, { serial: 9, expires: "2027-03-31T00:00:00Z" });
+  // A clock that runs ahead looks the same: refused, with both times in the log.
+  for (const now of [at, at + 1, at + 400 * 24 * 60 * MINUTE]) {
+    const r = await ctx.run(["--auto-run"], { now: () => now });
+    assert.deepEqual({ code: r.code, result: r.result }, { code: 0, result: "list_expired" });
+    assert.ok(r.detail.includes("2027-03-31T00:00:00Z") && r.detail.includes(new Date(now).toISOString()), r.detail);
+  }
+  assert.match(ctx.log().at(-1), /from=1\.0\.0 to=- result=list_expired detail=/);
+  assert.deepEqual(ctx.fileGets(), []);
+  assert.equal(existsSync(join(ctx.acp, "update-state.json")), false);
+  assertOn(ctx, "1.0.0");
+  assert.equal((await ctx.run(["--auto-run"], { now: () => at - 1 })).result, "updated");
+});
+
+test("expires: a list with no valid time is refused with no_valid_expiry", async (t) => {
+  const ctx = await setup(t);
+  const bad = [null, 1806451200000, "", "soon", "2099-01-01", "2099-01-01T00:00:00", "2099-01-01T00:00:00+02:00", "2099-02-30T00:00:00Z", "2099-13-01T00:00:00Z", ["2099-01-01T00:00:00Z"]];
+  for (const expires of bad) {
+    publish(ctx.server, KEY, { expires });
+    assert.equal((await ctx.run()).result, "no_valid_expiry", JSON.stringify(expires));
+  }
+  const manifest = publish(ctx.server, KEY);
+  delete manifest.expires;
+  putManifest(ctx.server, KEY, manifest);
+  assert.equal((await ctx.run()).result, "no_valid_expiry");
+  assert.match(ctx.log().at(-1), /result=no_valid_expiry detail=/);
+  assert.deepEqual(ctx.fileGets(), []);
+  assert.equal(existsSync(join(ctx.acp, "update-state.json")), false);
+  assertOn(ctx, "1.0.0");
+});
+
+// Makes the temp file of `name` in ~/.acp fail half-written, as on a full disk.
+function fullDiskFor(t, acp, name) {
+  const real = { openSync: fs.openSync, writeFileSync: fs.writeFileSync, renameSync: fs.renameSync };
+  const failing = new Set();
+  const renamed = [];
+  const restore = () => { Object.assign(fs, real); syncBuiltinESMExports(); };
+  fs.openSync = (path, ...rest) => {
+    const fd = real.openSync(path, ...rest);
+    if (dirname(String(path)) === acp && basename(String(path)).startsWith(`${name}.`) && String(path).endsWith(".tmp")) failing.add(fd);
+    else failing.delete(fd);
+    return fd;
+  };
+  fs.writeFileSync = (target, bytes, ...rest) => {
+    if (!failing.has(target)) return real.writeFileSync(target, bytes, ...rest);
+    real.writeFileSync(target, bytes.subarray(0, 10));
+    throw Object.assign(new Error("ENOSPC: no space left on device, write"), { code: "ENOSPC" });
+  };
+  fs.renameSync = (from, to) => { renamed.push(basename(String(to))); return real.renameSync(from, to); };
+  syncBuiltinESMExports();
+  t.after(restore);
+  return { renamed, restore };
+}
+
+for (const name of ["decide.mjs", "govern.mjs"]) {
+  test(`a disk that is full when ${name} is written leaves the installed pair and the kept pair as they were`, async (t) => {
+    const ctx = await setup(t);
+    publish(ctx.server, KEY);
+    assert.equal((await ctx.run()).result, "updated");
+    publish(ctx.server, KEY, { serial: 2, version: "1.2.0" });
+
+    const disk = fullDiskFor(t, ctx.acp, name);
+    const r = await ctx.run();
+    assert.deepEqual({ code: r.code, result: r.result }, { code: 0, result: "switch_failed" });
+    assert.match(r.detail, /ENOSPC/);
+    const back = await ctx.run(["--rollback"], { fetch: noNetwork });
+    assert.deepEqual({ code: back.code, result: back.result }, { code: 1, result: "switch_failed" });
+    assert.match(ctx.printed.at(-1), /Nothing changed\.$/);
+    disk.restore();
+    assert.deepEqual(disk.renamed.filter((f) => f === "decide.mjs" || f === "govern.mjs"), [], "neither file was switched");
+    assertOn(ctx, "1.1.0");
+    assert.equal(JSON.parse(readFileSync(join(ctx.acp, "versions", "previous", "meta.json"), "utf8")).version, "1.0.0");
+
+    assert.equal((await ctx.run()).result, "updated");
+    assertOn(ctx, "1.2.0");
+  });
+}
+
+// The clock is first read when the lock is taken: the pair changes just before.
+function switchedBeforeLock(ctx, version) {
+  let done = false;
+  return () => {
+    if (!done) {
+      done = true;
+      writeFileSync(join(ctx.acp, "govern.mjs"), fakeHook(version));
+      writeFileSync(join(ctx.acp, "decide.mjs"), fakeEngine(version));
+    }
+    return Date.now();
+  };
+}
+
+test("the installed version is read under the lock: a pair switched just before it is kept and logged under its own version", async (t) => {
+  const ctx = await setup(t);
+  publish(ctx.server, KEY, { version: "1.2.0" });
+  const r = await ctx.run(["--auto-run"], { now: switchedBeforeLock(ctx, "1.1.0") });
+  assert.deepEqual({ from: r.from, to: r.to, result: r.result }, { from: "1.1.0", to: "1.2.0", result: "updated" });
+  const previous = join(ctx.acp, "versions", "previous");
+  assert.equal(JSON.parse(readFileSync(join(previous, "meta.json"), "utf8")).version, "1.1.0");
+  assert.equal(readFileSync(join(previous, "govern.mjs"), "utf8"), fakeHook("1.1.0"));
+  assert.equal(readFileSync(join(previous, "decide.mjs"), "utf8"), fakeEngine("1.1.0"));
+
+  // --rollback too: the version it leaves is the one installed under the lock.
+  const back = await ctx.run(["--rollback"], { fetch: noNetwork, now: switchedBeforeLock(ctx, "1.3.0") });
+  assert.deepEqual({ from: back.from, to: back.to, result: back.result }, { from: "1.3.0", to: "1.1.0", result: "restored" });
+  assert.equal(ctx.state().skip, "1.3.0");
+});
+
+test("a hook replaced by something else while the run downloads is not switched over or kept under the wrong version", async (t) => {
+  const ctx = await setup(t);
+  publish(ctx.server, KEY);
+  const replaceThenFetch = (url, init) => {
+    if (String(url).endsWith("/govern.mjs")) {
+      writeFileSync(join(ctx.acp, "govern.mjs"), fakeHook("1.0.5"));
+      writeFileSync(join(ctx.acp, "decide.mjs"), fakeEngine("1.0.5"));
+    }
+    return viaServer(ctx.server)(url, init);
+  };
+  const r = await ctx.run(["--auto-run"], { fetch: replaceThenFetch });
+  assert.deepEqual({ code: r.code, result: r.result }, { code: 0, result: "installed_changed" });
+  assertOn(ctx, "1.0.5");
+  assert.equal(existsSync(join(ctx.acp, "versions", "previous")), false);
+});
+
+test("leftover temp files of the pair are removed: exact names only, regular files only, older than an hour only", async (t) => {
+  const ctx = await setup(t);
+  publish(ctx.server, KEY, { version: "1.0.0" });
+  const old = new Date(Date.now() - 61 * MINUTE);
+  const put = (name, when = old) => {
+    writeFileSync(join(ctx.acp, name), "x");
+    fs.utimesSync(join(ctx.acp, name), when, when);
+  };
+  const swept = ["govern.mjs.123.0123456789ab.tmp", "decide.mjs.9.abcdefabcdef.tmp"];
+  const kept = [
+    "govern.mjs.126.0123456789AB.tmp","govern.mjs.123.0123456789a.tmp", "govern.mjs.123.0123456789abc.tmp",
+    "govern.mjs.x.0123456789ab.tmp", "govern.mjs.0123456789ab.tmp", "govern.mjs.123.0123456789ab.tmp.bak",
+    "my-govern.mjs.123.0123456789ab.tmp", "governXmjs.123.0123456789ab.tmp", "network.json.123.0123456789ab.tmp",
+  ];
+  for (const name of [...swept, ...kept]) put(name);
+  put("decide.mjs.10.abcdefabcdef.tmp", new Date(Date.now() - 59 * MINUTE));
+  kept.push("decide.mjs.10.abcdefabcdef.tmp");
+  mkdirSync(join(ctx.acp, "govern.mjs.124.0123456789ab.tmp"));
+  fs.utimesSync(join(ctx.acp, "govern.mjs.124.0123456789ab.tmp"), old, old);
+  kept.push("govern.mjs.124.0123456789ab.tmp");
+  try {
+    fs.symlinkSync("network.json.123.0123456789ab.tmp", join(ctx.acp, "govern.mjs.125.0123456789ab.tmp"));
+    fs.lutimesSync(join(ctx.acp, "govern.mjs.125.0123456789ab.tmp"), old, old);
+    kept.push("govern.mjs.125.0123456789ab.tmp");
+  } catch { /* links need a privilege on this machine */ }
+
+  assert.equal((await ctx.run()).result, "up_to_date");
+  assert.deepEqual(readdirSync(ctx.acp).filter((f) => f.includes(".tmp")).sort(), kept.sort());
+  assert.equal(readFileSync(join(ctx.acp, "govern.mjs"), "utf8"), fakeHook("1.0.0"));
 });
 
 test("bad checksum: the run stops with nothing switched", async (t) => {
@@ -804,11 +1026,11 @@ test("a copy outside a bin/ directory loads acp-net.mjs only from beside itself,
   const beside = join(ctx.home, "flat2");
   mkdirSync(beside);
   fs.copyFileSync(UPDATER, join(beside, "acp-updater.mjs"));
-  writeFileSync(join(beside, "acp-net.mjs"), "export const acpFetch = (url, init, opts) => {\n  (globalThis.__acpUpdaterTestCalls ??= []).push({ url: String(url), method: init.method, dir: opts.dir });\n  return Promise.reject(new Error(\"sibling module used\"));\n};\n");
+  writeFileSync(join(beside, "acp-net.mjs"), "export const acpFetch = (url, init, opts) => {\n  (globalThis.__acpUpdaterTestCalls ??= []).push({ url: String(url), method: init.method, dir: opts.dir, maxBytes: opts.maxBytes });\n  return Promise.reject(new Error(\"sibling module used\"));\n};\n");
   const second = await import(pathToFileURL(join(beside, "acp-updater.mjs")).href);
   const s = await second.runUpdater(["--auto-run"], opts);
   assert.deepEqual({ result: s.result, detail: s.detail }, { result: "unreachable", detail: "sibling module used" });
-  assert.deepEqual(globalThis.__acpUpdaterTestCalls, [{ url: "https://agenticcontrolplane.com/releases/manifest.json", method: "GET", dir: ctx.acp }]);
+  assert.deepEqual(globalThis.__acpUpdaterTestCalls, [{ url: "https://agenticcontrolplane.com/releases/manifest.json", method: "GET", dir: ctx.acp, maxBytes: 256 * 1024 }]);
   assert.equal(globalThis.__acpUpdaterTestPlanted, undefined);
   assertOn(ctx, "1.0.0");
 });
