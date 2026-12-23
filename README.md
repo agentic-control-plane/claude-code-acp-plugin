@@ -144,6 +144,26 @@ node bin/govern.mjs --self-check
 
 Checks that this copy of the hook and the `decide.mjs` beside it load and give the expected verdicts on a fixed set of calls: one the hardline floor denies, one the destructive floor asks about, one uninstall attempt and one harmless read. The calls are judged, never run. It makes no network request, ignores your key and any installed `~/.acp/decide.mjs`, and writes only to a temp directory it removes. It prints one line with the hook version and the number of checks passed and exits 0, or names each failed check and exits 1. Copies older than 0.36.6 don't know the flag and can exit 0 without checking anything, so look for the `self-check passed` line as well as the exit code.
 
+## Updater (not switched on yet)
+
+`bin/acp-updater.mjs` is included in this repository but is not switched on: nothing starts it, and it trusts no signing key, so `--auto-run` changes nothing and `--status` says updates are not set up. The rest of this section describes how it works with a trusted key.
+
+```bash
+node bin/acp-updater.mjs --status              # installed and listed version, auto, pin, last result
+node bin/acp-updater.mjs --auto-run            # check the release list and switch if due
+node bin/acp-updater.mjs --auto on|off         # turn automatic updates on or off
+node bin/acp-updater.mjs --pin <version>|none  # hold the installed version / release the hold
+node bin/acp-updater.mjs --rollback            # put back the pair kept from before the last switch
+```
+
+Updates the installed hook and engine (`~/.acp/govern.mjs` and `~/.acp/decide.mjs`) from a signed release list.
+
+`--auto-run` fetches `https://agenticcontrolplane.com/releases/manifest.json` and its `.sig` (through your proxy and company certificate, as below), checks the Ed25519 signature against the keys built into the file, and refuses a list that is past its `expires` time by this machine's clock, or older than one it has already accepted. It downloads the two files into a new directory under `~/.acp/versions/`, compares each sha256 with the list, and runs the new hook's self-check there. Only then does it switch, engine first and hook second, keeping the replaced pair in `~/.acp/versions/previous/`. It runs the self-check again on the installed files and puts the previous pair back if that fails; the pair kept before that attempt stays the kept one. Any failed check, or no network, leaves you on the version you had; the reason is one line in `~/.acp/update.log`, and the exit code is 0. The address and the keys cannot be changed by an environment variable. The updater reads no key or token, sends only GET requests, and edits no harness configuration.
+
+The release list can pause a rollout, release a version to a percentage of machines (each machine picks its own random bucket once, in `~/.acp/update-state.json`), and revoke a version: a machine on a revoked version goes back to its kept previous version, or on to the listed one if that passes the checks. While the list is paused no machine switches at all, a machine on a revoked version included. If the check after a switch only runs out of time, the previous pair is put back and the version is tried again on later runs, three times in all.
+
+Settings live in `~/.acp/update.json`: `{ "auto": false }` or `{ "pin": "<version>" }` stops `--auto-run` from switching, and `{ "channel": "canary" }` takes the canary channel, which ignores the percentage. A machine-wide file (`/etc/acp/update.json`, or `%ProgramData%\acp\update.json` on Windows) is read too and wins where both set the same key; when it is what stops a run, the line in `update.log` names it, and `--status` shows which file each setting comes from. The updater trusts that file as it finds it. `/etc/acp` needs root, but on Windows any standard user can create a folder under `%ProgramData%`, so on a shared Windows machine an administrator should create `%ProgramData%\acp` and remove write access for ordinary users; otherwise one user can turn updates off for everyone. After `--rollback`, automatic updates do not return to the version you left; a later version is still taken, so use `--pin` to stay put.
+
 ## Pause / disable
 
 ```bash
