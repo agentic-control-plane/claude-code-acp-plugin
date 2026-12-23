@@ -327,9 +327,10 @@ function innerShellCommand(bin, args) {
   return undefined;
 }
 
-/** Join shell line continuations: a backslash right before a newline (LF or
- *  CRLF) is whitespace to the shell, so the floors read the command that will
- *  run and not its first line. Left alone, as the shell leaves them: single
+/** Join shell line continuations. The shell deletes a backslash and the
+ *  newline after it, so a word may run on across lines (`--for\⏎ce`); the
+ *  floors then read the command that will run and not its first line. Before
+ *  a CRLF the pair becomes a space. Left alone, as the shell leaves them: single
  *  quotes, comments, and an escaped backslash before a newline. A single
  *  quote that never closes is read as a plain character. Callers drop data
  *  heredoc bodies first. One pass, linear. */
@@ -338,22 +339,25 @@ function joinContinuations(text) {
   if (!/\\\r?\n/.test(s)) return s;
   let out = "";
   let quote = null;
+  let last = "\n";   // last character kept: a `#` opens a comment only at a word start
   for (let i = 0; i < s.length; i++) {
     const ch = s[i];
     if (ch === "\\") {
-      const width = s[i + 1] === "\n" ? 1 : s[i + 1] === "\r" && s[i + 2] === "\n" ? 2 : 0;
-      if (width) { out += " "; i += width; } else { out += ch + (s[i + 1] ?? ""); i++; }
+      if (s[i + 1] === "\n") i++;
+      else if (s[i + 1] === "\r" && s[i + 2] === "\n") { out += last = " "; i += 2; }
+      else { out += ch + (s[i + 1] ?? ""); last = ch; i++; }
       continue;
     }
     let end = -1;   // last index of a span copied as it is
     if (ch === '"') quote = quote ? null : '"';
     else if (!quote && ch === "'") end = s.indexOf("'", i + 1);
-    else if (!quote && ch === "#" && (i === 0 || /[\s;|&(]/.test(s[i - 1]))) {
+    else if (!quote && ch === "#" && /[\s;|&(]/.test(last)) {
       const nl = s.indexOf("\n", i);
       end = nl < 0 ? s.length - 1 : nl;
     }
-    if (end < 0) { out += ch; continue; }
+    if (end < 0) { out += last = ch; continue; }
     out += s.slice(i, end + 1);
+    last = s[end];
     i = end;
   }
   return out;
@@ -368,7 +372,9 @@ function tokenFloorScan(cmd, depth = 0) {
     if (hit) return hit;
     const inner = innerShellCommand(bin, args);
     if (inner) {
-      const h = tokenFloorScan(joinContinuations(inner), depth + 1);
+      // Both readings, so the joined one can only add a deny.
+      const j = joinContinuations(inner);
+      const h = tokenFloorScan(inner, depth + 1) || (j !== inner ? tokenFloorScan(j, depth + 1) : null);
       if (h) return h;
     }
   }
@@ -679,37 +685,49 @@ export function sqlPayloads(cmd) {
 // branch just as the plain flag does; a lease only refuses when the remote
 // moved since the last fetch. Git's negated forms start with `--no-` and
 // match no alternative. `+main` forces as surely as `+main:main`.
-const FORCE_FLAG_RE = /\s(?:--force\b|-[a-eg-zA-Z]*f[a-zA-Z]*(?=\s|$)|\+[^\s:]+(?::|(?=\s|$)))/;
+const FORCE_FLAG = String.raw`(?:--force\b|-[a-eg-zA-Z]*f[a-zA-Z]*(?=\s|$)|\+[^\s:]+(?::|(?=\s|$)))`;
+const FORCE_FLAG_RE = new RegExp(String.raw`\s${FORCE_FLAG}`);
+const FORCE_FLAG_NEXT_LINE_RE = new RegExp(String.raw`\n${FORCE_FLAG}`, "y");
 
 /** `git … push … <force flag>` inside one run between `| ; &` and newlines.
  *  The first `git` and the first `push` after it leave the most text for the
- *  flag, so one probe per run decides it and the scan stays linear. */
+ *  flag, so one probe per run decides it and the scan stays linear. A flag
+ *  that opens the next line counts too, as it always has. */
 function isForcePush(masked) {
+  let end = -1;
   for (const run of masked.split(/[|;&\n]/)) {
+    end += run.length + 1;   // index of the separator that closed this run
     const g = /\bgit\b/.exec(run);
     if (!g) continue;
     const push = /\bpush\b/g;
     push.lastIndex = g.index + 3;
     const p = push.exec(run);
-    if (p && FORCE_FLAG_RE.test(run.slice(p.index + 4))) return true;
+    if (!p) continue;
+    if (FORCE_FLAG_RE.test(run.slice(p.index + 4))) return true;
+    FORCE_FLAG_NEXT_LINE_RE.lastIndex = end;
+    if (FORCE_FLAG_NEXT_LINE_RE.test(masked)) return true;
   }
   return false;
 }
 
 const DOWNLOADER_RE = /\b(?:curl|wget)\b/;
-const SHELL_AFTER_PIPE_RE = /^\s*(?:sudo\s+(?:-\S+\s+)*)?(?:\S*\/)?(?!ssh\b)[a-z]{0,3}sh\b/;
+const SHELL_AFTER_PIPE_RE = /^(?:sudo\s+(?:-\S+\s+)*)?(?:\S*\/)?(?!ssh\b)[a-z]{0,3}sh\b/;
 const SHELL_AFTER_PIPE_WINDOW = 512;
 
 /** `curl|wget …` in the run that ends at a `|`, and a shell right after it.
- *  Each run is read once and a bounded window after its pipe, so the scan
- *  stays linear on a long line. */
+ *  Each run is read once, then the text after its pipe: any whitespace, and
+ *  a bounded window from the first word, so the scan stays linear on a long
+ *  line. Accepted limit: a shell behind more than 512 characters of `sudo`
+ *  flags or path is not seen. */
 function pipesToShell(masked) {
   let start = 0;
   for (const m of masked.matchAll(/[|;&\n]/g)) {
-    const after = m.index + 1;
-    if (m[0] === "|" && DOWNLOADER_RE.test(masked.slice(start, m.index)) &&
-      SHELL_AFTER_PIPE_RE.test(masked.slice(after, after + SHELL_AFTER_PIPE_WINDOW))) return true;
-    start = after;
+    if (m[0] === "|" && DOWNLOADER_RE.test(masked.slice(start, m.index))) {
+      let word = m.index + 1;
+      while (word < masked.length && /\s/.test(masked[word])) word++;
+      if (SHELL_AFTER_PIPE_RE.test(masked.slice(word, word + SHELL_AFTER_PIPE_WINDOW))) return true;
+    }
+    start = m.index + 1;
   }
   return false;
 }
@@ -827,7 +845,19 @@ const UNINSTALL_SCRIPT_RE = new RegExp(
 );
 // … or executed directly (`~/.acp/uninstall.sh`).
 const UNINSTALL_SCRIPT_DIRECT_RE = /(?:^|[;&|]\s*|\$\(\s*)['"]?\S*[/\\]\.acp[/\\]uninstall\.(?:sh|ps1)\b/im;
-const UNINSTALL_FETCH_RE = /\b(?:curl|wget|irm|iwr|Invoke-WebRequest|Invoke-RestMethod)\b[^\n]*?agenticcontrolplane\.com\/uninstall\.(?:sh|ps1)\b/i;
+const UNINSTALL_FETCHER_RE = /\b(?:curl|wget|irm|iwr|Invoke-WebRequest|Invoke-RestMethod)\b/i;
+const UNINSTALL_URL_RE = /agenticcontrolplane\.com\/uninstall\.(?:sh|ps1)\b/gi;
+/** A download command, then the uninstaller's address, on one line. The first
+ *  command and the last address decide it, so a long line is read once. */
+function fetchesUninstaller(text) {
+  for (const line of text.split("\n")) {
+    let url = -1;
+    for (const m of line.matchAll(UNINSTALL_URL_RE)) url = m.index;
+    const cmd = url < 0 ? null : UNINSTALL_FETCHER_RE.exec(line);
+    if (cmd && cmd.index + cmd[0].length <= url) return true;
+  }
+  return false;
+}
 // `find ~/.acp -delete` / `find ~ -name .acp -exec rm -rf {} +`.
 const FIND_DELETE_RE = /\bfind\b[^\n;|&]*?[\s'"/\\]\.acp(?![\w.-])[^\n;|&]*?\s(?:-delete\b|-exec\s+(?:\S*[/\\])?(?:rm|rmdir|unlink)\b)/i;
 // Inline scripts are quoted spans with whitespace (blanked by the prose
@@ -929,7 +959,7 @@ export function uninstallFloor(toolName, toolInput) {
     if (UNINSTALL_CMD_RE.test(masked) || UNINSTALL_SCRIPT_RE.test(masked) || UNINSTALL_SCRIPT_DIRECT_RE.test(masked)) {
       return "runs the ACP uninstaller";
     }
-    if (UNINSTALL_FETCH_RE.test(masked)) return "fetches the ACP uninstaller";
+    if (fetchesUninstaller(masked)) return "fetches the ACP uninstaller";
     if (PLUGIN_DISABLE_RE.test(masked)) return "disables the ACP plugin";
     if (FIND_DELETE_RE.test(masked) || recursiveDeleteOfAcp(masked)) {
       return `removes the ACP directory (${pwsh ? "PowerShell" : "shell"})`;
