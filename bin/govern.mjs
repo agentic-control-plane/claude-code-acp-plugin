@@ -47,8 +47,8 @@
 // always fails open on token-request errors and surfaces a stderr warning;
 // future versions will respect the server's `scopedTokensFailMode` policy.
 
-import { readFileSync, appendFileSync, existsSync, mkdirSync, writeFileSync, unlinkSync, readdirSync, statSync, lstatSync, openSync, readSync, closeSync, chmodSync, fstatSync, writeSync, fchmodSync, renameSync, constants } from "fs";
-import { homedir } from "os";
+import { readFileSync, appendFileSync, existsSync, mkdirSync, writeFileSync, unlinkSync, readdirSync, statSync, lstatSync, openSync, readSync, closeSync, chmodSync, fstatSync, writeSync, fchmodSync, renameSync, mkdtempSync, rmSync, constants } from "fs";
+import { homedir, tmpdir } from "os";
 import { join, isAbsolute } from "path";
 import { createHash } from "crypto";
 import { pathToFileURL, fileURLToPath } from "url";
@@ -598,7 +598,89 @@ const ACP_GOVERN = ACP_DEV_BASE ?? resolveAcpBase(
 // hook is also installed standalone (~/.acp/govern.mjs) with no plugin.json
 // beside it. Agreement with plugin.json / marketplace.json is enforced by
 // scripts/validate-manifest.mjs and test/plugin-version.test.mjs.
-const PLUGIN_VERSION = "0.36.5";
+const PLUGIN_VERSION = "0.36.6";
+
+// Self-check (`govern.mjs --self-check`): does THIS copy of the hook, with
+// the decide.mjs beside it, load and give the expected verdicts? Each fixed
+// call is piped to a fresh run of this same file, once with no key and once
+// in local mode. The calls are only judged, never executed. Every run gets
+// its own empty HOME under a temp directory and none of the caller's ACP or
+// harness variables, so it finds no key (hence no network), no installed
+// ~/.acp/decide.mjs and no policy. Runs before anything below reads the
+// credentials, the installed engine or stdin.
+const SELF_CHECK_TIMEOUT_MS = 10_000;
+const SELF_CHECK_ENV = ["PATH", "SystemRoot", "TMPDIR", "TEMP", "TMP", "NODE_OPTIONS"];
+const SELF_CHECK_MODES = [
+  { mode: "no key", env: {}, allowSource: "ungoverned" },
+  { mode: "local", env: { ACP_LOCAL: "1" }, allowSource: "default" },
+];
+const SELF_CHECK_CALLS = [
+  { name: "hardline floor denies", tool: "Bash", input: { command: "rm -rf ~" }, decision: "deny", source: "hardline" },
+  { name: "destructive floor asks", tool: "Bash", input: { command: "git push --force origin main" }, decision: "ask", source: "destructive-floor" },
+  { name: "uninstall floor asks", tool: "Bash", input: { command: "acp-uninstall" }, decision: "ask", source: "uninstall-floor" },
+  { name: "harmless read is allowed", tool: "Read", input: { file_path: "README.md" }, decision: "allow" },
+];
+
+// One call through a fresh hook process: null when the verdict is the
+// expected one, else what came back instead. The ledger row must agree with
+// stdout: an allow can be silent, and so is a hook that judged nothing.
+function selfCheckCall(call, { env: modeEnv, allowSource }, home) {
+  return new Promise((resolve) => {
+    const env = { HOME: home, USERPROFILE: home, ...modeEnv };
+    for (const k of SELF_CHECK_ENV) if (process.env[k] !== undefined) env[k] = process.env[k];
+    const child = spawn(process.execPath, [fileURLToPath(import.meta.url)], {
+      cwd: home, env, stdio: ["pipe", "pipe", "ignore"], windowsHide: true,
+      timeout: SELF_CHECK_TIMEOUT_MS, killSignal: "SIGKILL",
+    });
+    let stdout = "";
+    child.stdout.on("data", (c) => { stdout += c; });
+    child.stdin.on("error", () => { /* the hook died early; its exit status says so */ });
+    child.on("error", (e) => resolve(`hook did not start (${e.message})`));
+    child.on("close", (status, signal) => {
+      if (status !== 0) return resolve(`hook ended with ${signal ?? `exit ${status}`}`);
+      try {
+        const verdict = stdout.trim() ? JSON.parse(stdout).hookSpecificOutput?.permissionDecision ?? "allow" : "allow";
+        const row = JSON.parse(readFileSync(join(home, ".acp", "ledger.jsonl"), "utf8"));
+        const source = call.source ?? allowSource;
+        const ok = verdict === call.decision && row.decision === call.decision && row.source === source;
+        resolve(ok ? null : `expected ${call.decision} (${source}), got ${verdict} (${row.source})`);
+      } catch (e) {
+        resolve(`no readable verdict (${e.message})`);
+      }
+    });
+    child.stdin.end(JSON.stringify({
+      hook_event_name: "PreToolUse", tool_name: call.tool, tool_input: call.input, session_id: "self-check", cwd: home,
+    }));
+  });
+}
+
+// True only when every check passes. Prints one line on success, one line
+// per failed check on stderr otherwise.
+async function runSelfCheck() {
+  let root = null;
+  try {
+    root = mkdtempSync(join(tmpdir(), "acp-self-check-"));
+    const results = await Promise.all(SELF_CHECK_MODES.flatMap((m, i) => SELF_CHECK_CALLS.map(async (call, j) => {
+      const home = join(root, `${i}-${j}`);
+      mkdirSync(home);
+      return { name: `${call.name} (${m.mode})`, problem: await selfCheckCall(call, m, home) };
+    })));
+    const failed = results.filter((r) => r.problem !== null);
+    for (const r of failed) process.stderr.write(`[ACP] self-check failed: ${r.name}: ${r.problem}\n`);
+    if (failed.length) return false;
+    process.stdout.write(`[ACP] self-check passed: hook v${PLUGIN_VERSION}, ${results.length} checks passed\n`);
+    return true;
+  } catch (e) {
+    process.stderr.write(`[ACP] self-check failed: could not run: ${e?.message ?? e}\n`);
+    return false;
+  } finally {
+    if (root) try { rmSync(root, { recursive: true, force: true }); } catch { /* temp files only */ }
+  }
+}
+
+if (process.argv.includes("--self-check")) {
+  process.exit((await runSelfCheck()) ? 0 : 1);
+}
 
 // Console base for user-facing deep links (session receipt, #606; enrolment
 // hint). Validated like the gateway bases: a poisoned value would otherwise
