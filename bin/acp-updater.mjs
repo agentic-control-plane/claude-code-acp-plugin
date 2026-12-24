@@ -23,7 +23,9 @@
 //      list whose `serial` is below the highest one accepted so far.
 //   4. Decides whether this machine moves: `paused` (no switch of any kind),
 //      `revoked`, `rollout_percent` against this machine's own random bucket,
-//      channel.
+//      channel. A version this machine went back from, or one the hook
+//      loader could not load (~/.acp/loader-skip.json), is not switched to,
+//      unless the installed version is revoked and it is the way off.
 //   5. Downloads the pair into a new 0700 directory under ~/.acp/versions/,
 //      compares each sha256 with the list, and runs
 //      `node <new>/govern.mjs --self-check` there (10 second limit).
@@ -129,6 +131,7 @@ export function updaterPaths(home, platform = process.platform, env = process.en
     state: p.join(dir, "update-state.json"),
     lock: p.join(dir, "update.lock"),
     log: p.join(dir, "update.log"),
+    loaderSkip: p.join(dir, "loader-skip.json"),
   };
 }
 
@@ -291,11 +294,12 @@ function readConfig(paths) {
 
 // ---- state, log, lock -----------------------------------------------------
 
-// { id, serial, skip, skipBy, slow, listed }: this machine's random id, the
-// highest serial accepted, a version automatic updates will not return to
-// (skipBy "user" when --rollback left it), the version whose check after the
-// switch ran out of time and how often, and the version last seen in an
-// accepted list.
+// { id, serial, skip, skipBy, slow, listed, installed, keptRevoked }: this
+// machine's random id, the highest serial accepted, a version automatic
+// updates will not return to (skipBy "user" when --rollback left it), the
+// version whose check after the switch ran out of time and how often, the
+// version last seen in an accepted list, and the two notes for the hook
+// loader (see noteForLoader).
 function readState(paths) {
   const j = readSmallJson(paths.state) ?? {};
   const state = {};
@@ -309,7 +313,30 @@ function readState(paths) {
     state.slow = { version: j.slow.version, count: j.slow.count };
   }
   if (isObject(j.listed) && isVersion(j.listed.version)) state.listed = j.listed;
+  if (isVersion(j.installed)) state.installed = j.installed;
+  if (isVersion(j.keptRevoked)) state.keptRevoked = j.keptRevoked;
   return state;
+}
+
+// What the hook loader (govern-loader.mjs) reads from the state, set here and
+// written by the caller: `installed`, the version this run found or put in
+// place, which the loader uses for a hook file that no longer carries one; and
+// `keptRevoked`, the version of the kept hook when the accepted list revokes
+// it, which the loader then does not run.
+function noteForLoader(paths, state, installed, revoked) {
+  state.installed = installed;
+  let kept = null;
+  try {
+    kept = readRegular(paths.p.join(paths.previous, "govern.mjs"))?.toString("utf8").match(VERSION_IN_HOOK)?.[1] ?? null;
+  } catch { /* no kept hook the loader could run */ }
+  if (kept && revoked.includes(kept)) state.keptRevoked = kept; else delete state.keptRevoked;
+}
+
+// The version the hook loader (govern-loader.mjs) could not load, from the
+// marker it leaves, or null. Automatic updates do not switch to that version.
+function loaderSkip(paths) {
+  const version = readSmallJson(paths.loaderSkip)?.version;
+  return isVersion(version) ? version : null;
 }
 
 const logField = (v) => String(v ?? "-").replace(/[^\x21-\x7e]+/g, "_").slice(0, 200) || "-";
@@ -767,7 +794,7 @@ function finish(ctx, record, code = 0) {
 
 // Download, verify, self-check, keep, switch, check again. Every early return
 // leaves the installed pair as it was.
-async function install(ctx, { installed, channel, state, end }) {
+async function install(ctx, { installed, channel, state, revoked, end }) {
   const { paths } = ctx;
   const { p } = paths;
   const newDir = p.join(paths.versions, `new-${channel.version}-${randomBytes(6).toString("hex")}`);
@@ -828,13 +855,15 @@ async function install(ctx, { installed, channel, state, end }) {
       try { writeJson(paths.state, state); } catch { /* the log line still says what happened */ }
       return end(restored ? "rolled_back" : "rollback_failed", { detail: after.why });
     }
-    if (older) try { rmSync(older, { recursive: true, force: true }); } catch { /* swept by the next run */ }
-    if (state.skip || state.slow) {
-      delete state.skip;
-      delete state.skipBy;
-      delete state.slow;
-      try { writeJson(paths.state, state); } catch { /* cleared by a later run */ }
-    }
+    // A version the hook loader marked is not the one to keep: the pair kept
+    // before it, which the loader has been running, stays the kept pair.
+    if (older && loaderSkip(paths) === installed.version) unkeep(paths, older);
+    else if (older) try { rmSync(older, { recursive: true, force: true }); } catch { /* swept by the next run */ }
+    delete state.skip;
+    delete state.skipBy;
+    delete state.slow;
+    noteForLoader(paths, state, channel.version, revoked);
+    try { writeJson(paths.state, state); } catch { /* written by a later run */ }
     return end("updated");
   } finally {
     try { rmSync(newDir, { recursive: true, force: true, maxRetries: 3, retryDelay: 100 }); } catch { /* swept by the next run */ }
@@ -893,6 +922,7 @@ async function autoRunLocked(ctx, installed, config, end) {
   state.serial = manifest.serial;
   state.id ??= randomBytes(16).toString("hex");
   state.listed = { version: to, channel: channelName, serial: manifest.serial, at: new Date(ctx.now()).toISOString() };
+  noteForLoader(paths, state, from, manifest.revoked);
   try { writeJson(paths.state, state); } catch (e) {
     return end("unwritable", { detail: e?.message });
   }
@@ -903,7 +933,11 @@ async function autoRunLocked(ctx, installed, config, end) {
   if (manifest.paused) return end("paused", { to });
   if (onRevoked) {
     const back = await restoreForRevoked(ctx, manifest.revoked, from);
-    if (back?.version) return end("revoked_restored", { to: back.version });
+    if (back?.version) {
+      state.installed = back.version;
+      try { writeJson(paths.state, state); } catch { /* written by a later run */ }
+      return end("revoked_restored", { to: back.version });
+    }
     if (back?.stuck) return end("rollback_failed", { to: back.to, detail: back.stuck });
     // No usable kept pair: the listed version is the way off, whatever the percentage.
   }
@@ -912,11 +946,15 @@ async function autoRunLocked(ctx, installed, config, end) {
   if (state.skip === to && !(onRevoked && state.skipBy === "user")) {
     return end("held", { to, detail: "this machine went back from this version" });
   }
+  // The loader's marker holds the same way, and it too gives way on a revoked
+  // version: the self-checks below still stand between the machine and a
+  // version that cannot load.
+  if (!onRevoked && loaderSkip(paths) === to) return end("held", { to, detail: "the hook loader could not load this version" });
   if (!onRevoked && !canary) {
     const bucket = rolloutBucket(state.id);
     if (bucket >= channel.percent) return end("not_in_rollout", { to, detail: `bucket ${bucket}, rollout ${channel.percent}%` });
   }
-  return await install(ctx, { installed, channel, state, end: (result, extra = {}) => end(result, { to, ...extra }) });
+  return await install(ctx, { installed, channel, state, revoked: manifest.revoked, end: (result, extra = {}) => end(result, { to, ...extra }) });
 }
 
 async function autoRun(ctx) {
@@ -980,6 +1018,7 @@ async function rollback(ctx) {
       const state = readState(paths);
       state.skip = from;
       state.skipBy = "user";
+      state.installed = to;
       delete state.slow;
       try {
         writeJson(paths.state, state);
@@ -1033,6 +1072,8 @@ function status(ctx) {
     lines.push("pin:       unknown");
   }
   if (state.skip) lines.push(`held back: ${state.skip} (this machine went back from it)`);
+  const unloadable = loaderSkip(paths);
+  if (unloadable && unloadable !== state.skip) lines.push(`held back: ${unloadable} (the hook loader could not load it)`);
   lines.push(`last:      ${lastLogLine(paths) ?? "none"}`);
   ctx.out(lines.join("\n"));
   return { code: 0, from: installed.version, to: state.listed?.version ?? null, result: "status", detail: null };
