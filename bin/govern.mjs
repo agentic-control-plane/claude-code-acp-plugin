@@ -598,7 +598,7 @@ const ACP_GOVERN = ACP_DEV_BASE ?? resolveAcpBase(
 // hook is also installed standalone (~/.acp/govern.mjs) with no plugin.json
 // beside it. Agreement with plugin.json / marketplace.json is enforced by
 // scripts/validate-manifest.mjs and test/plugin-version.test.mjs.
-const PLUGIN_VERSION = "0.36.7";
+const PLUGIN_VERSION = "0.36.8";
 
 // Self-check (`govern.mjs --self-check`): does THIS copy of the hook, with
 // the decide.mjs beside it, load and give the expected verdicts? Each fixed
@@ -1360,9 +1360,13 @@ function warnUncredentialed(input) {
     );
   } catch { /* the lapse log is best-effort — never block a call on it */ }
 
+  const updateLine = claimUpdateNotice();
   const marker = join(homedir(), ".acp", "nocred-session");
   try {
-    if (readFileSync(marker, "utf8").trim() === sessionId) return;
+    if (readFileSync(marker, "utf8").trim() === sessionId) {
+      if (updateLine) process.stdout.write(JSON.stringify({ systemMessage: updateLine }));
+      return;
+    }
   } catch { /* no marker yet — this is the session's first call */ }
   try {
     mkdirSync(join(homedir(), ".acp"), { recursive: true });
@@ -1372,7 +1376,8 @@ function warnUncredentialed(input) {
   process.stdout.write(JSON.stringify({
     systemMessage:
       "[ACP] ⚠ UNGOVERNED: no API key found at ~/.acp/credentials — tool calls are running WITHOUT policy checks, and ACP has no record of them. " +
-      "Get your key at https://cloud.agenticcontrolplane.com, then: echo 'YOUR_API_KEY' > ~/.acp/credentials — and restart this session.",
+      "Get your key at https://cloud.agenticcontrolplane.com, then: echo 'YOUR_API_KEY' > ~/.acp/credentials — and restart this session." +
+      (updateLine ? `\n${updateLine}` : ""),
   }));
 }
 
@@ -1400,7 +1405,7 @@ function blockUnenrolled(input) {
       systemMessage: reason,
     }));
   } else {
-    process.stdout.write(JSON.stringify({ systemMessage: reason }));
+    process.stdout.write(JSON.stringify({ systemMessage: [reason, claimUpdateNotice()].filter(Boolean).join("\n") }));
   }
 }
 
@@ -1637,6 +1642,124 @@ if (process.argv.includes("--flush")) {
   process.exit(0);
 }
 
+// Background updater: when to start it, what to start, and the line about
+// what it did. The block between the markers is the one in
+// lib/staleNotice.mjs with `export ` removed; test/update-trigger.test.mjs
+// checks the two are identical. Declared here, above the no-key and local
+// exits, because those runs start the updater and show its line too.
+// update-trigger:begin
+const UPDATE_CHECK_MS = 24 * 60 * 60 * 1000;
+const UPDATE_CHECK_NEWER_MS = 60 * 60 * 1000;
+
+/** How long to wait between two updater runs: 24 hours, or 1 hour when
+ *  `latest` (from the response headers) is newer than the running hook. */
+function updateCheckWaitMs(current, latest) {
+  return compareSemver(current, latest) < 0 ? UPDATE_CHECK_NEWER_MS : UPDATE_CHECK_MS;
+}
+
+/** The updater under `acpDir` (`file`) and the fixed command that runs it.
+ *  `cwd` is never the project, where a planted file could be picked up.
+ *  Windows cannot run a .cmd file directly, so cmd.exe is named by its full
+ *  path: neither ComSpec nor PATH picks the program. The .cmd is named
+ *  relative to `cwd`, because cmd.exe would expand a %NAME% in a full path. */
+function updaterStart(acpDir, platform, join) {
+  if (platform === "win32") {
+    const file = join(acpDir, "bin", "acp-update.cmd");
+    return { file, command: "C:\\Windows\\System32\\cmd.exe", args: ["/d", "/s", "/c", '".\\bin\\acp-update.cmd --auto-run"'], cwd: acpDir, verbatim: true };
+  }
+  const file = join(acpDir, "bin", "acp-update");
+  return { file, command: file, args: ["--auto-run"], cwd: acpDir, verbatim: false };
+}
+
+/** The newest line of update.log that a person should hear about, or null.
+ *  `id` (time, versions, result) tells one event from the next. `restored` is
+ *  left out: the person ran `--rollback` and has read its answer. */
+function newestUpdateEvent(logText) {
+  const lines = String(logText ?? "").split("\n");
+  for (let i = lines.length - 1; i >= 0; i--) {
+    const m = /^\S+ from=(\S+) to=(\S+) result=(updated|rolled_back|revoked_restored|selfcheck_failed|loader_fallback)(?= |$)/.exec(lines[i]);
+    if (m) return { id: m[0], from: m[1], to: m[2], result: m[3] };
+  }
+  return null;
+}
+
+/** The one line for such an event. Only plain version numbers from the log
+ *  are printed; null when an event lacks the ones it needs. A
+ *  `loader_fallback` line must carry the version that did not load as `from`
+ *  and the one running instead as `to`. */
+function updateEventText({ from, to, result }) {
+  const known = [from, to].every((v) => /^\d{1,5}\.\d{1,5}\.\d{1,5}$/.test(v));
+  if (result === "loader_fallback") {
+    return known
+      ? `[ACP] ${from} did not load; running ${to} instead, nothing to do`
+      : "[ACP] the installed hook did not load; running the kept version instead, nothing to do";
+  }
+  if (!known) return null;
+  if (result === "updated") return `[ACP] updated ${from} to ${to}`;
+  if (result === "rolled_back") return `[ACP] an update to ${to} failed its check after the switch; back on ${from}, nothing to do`;
+  if (result === "revoked_restored") return `[ACP] ${from} was revoked; returned to ${to}, nothing to do`;
+  // `acp-update --rollback` records a failed check too, with a lower version.
+  const what = compareSemver(to, from) < 0 ? "a return" : "an update";
+  return `[ACP] ${what} to ${to} failed its check; still on ${from}, nothing to do`;
+}
+// update-trigger:end
+
+const UPDATE_CHECK_MARKER = join(ACP_DIR, ".update-check");
+const UPDATE_NOTICE_MARKER = join(ACP_DIR, ".update-notice");
+const UPDATE_LOG_MAX_BYTES = 1024 * 1024;
+
+// True when Claude Code owns this copy: it sets CLAUDE_PLUGIN_ROOT and runs
+// the hook from ~/.claude/plugins/, and updates that copy itself.
+const FROM_PLUGIN_DIR = Boolean(
+  (typeof process.env.CLAUDE_PLUGIN_ROOT === "string" && process.env.CLAUDE_PLUGIN_ROOT.trim())
+  || /[\\/]\.claude[\\/]plugins[\\/]/.test(fileURLToPath(import.meta.url)),
+);
+
+// The version header of this run's response, when there was one.
+let latestFromHeaders = null;
+
+/** Start `acp-update --auto-run` when it is due. Runs as the hook exits, so
+ *  the verdict is already written and the version header already read.
+ *  Detached, no stdio, never waited for; any failure is silent and the next
+ *  try is after the usual wait. */
+function startUpdaterIfDue() {
+  try {
+    if (FROM_PLUGIN_DIR || process.env.CI) return;
+    const config = JSON.parse(readFileSync(join(ACP_DIR, "update.json"), "utf8"));
+    if (typeof config !== "object" || config === null || Array.isArray(config) || config.auto === false) return;
+    const start = updaterStart(ACP_DIR, process.platform, join);
+    if (!existsSync(start.file)) return;
+    if (!shouldNoticeNow({ markerPath: UPDATE_CHECK_MARKER, ttlMs: updateCheckWaitMs(PLUGIN_VERSION, latestFromHeaders) })) return;
+    const child = spawn(start.command, start.args, {
+      cwd: start.cwd, detached: true, stdio: "ignore", windowsHide: true, windowsVerbatimArguments: start.verbatim,
+    });
+    child.on("error", () => { /* did not start */ });
+    child.unref();
+  } catch { /* an update check must never touch the call path */ }
+}
+
+/** The line about the updater's newest event, once per event, on a fresh
+ *  session start only (not /clear, resume or compaction). The marker is
+ *  written before the line is returned; any failure is silence. */
+function claimUpdateNotice() {
+  try {
+    if (EARLY_HOOK_EVENT !== "SessionStart" || (input.source && input.source !== "startup")) return null;
+    const log = join(ACP_DIR, "update.log");
+    const st = lstatSync(log);
+    if (!st.isFile() || st.size > UPDATE_LOG_MAX_BYTES) return null;
+    const event = newestUpdateEvent(readFileSync(log, "utf8"));
+    const text = event && updateEventText(event);
+    if (!text) return null;
+    let shown = "";
+    try { shown = readFileSync(UPDATE_NOTICE_MARKER, "utf8").trim(); } catch { /* none shown yet */ }
+    if (shown === event.id) return null;
+    writeFileSync(UPDATE_NOTICE_MARKER, event.id);
+    return text;
+  } catch {
+    return null;
+  }
+}
+
 // Read stdin via async iteration, not readFileSync("/dev/stdin"): on Linux a
 // non-blocking pipe makes the sync read throw EAGAIN, which would silently
 // skip governance for every call. (Caught by CI on ubuntu in acp-install.)
@@ -1652,6 +1775,7 @@ try {
   process.exit(0);
 }
 if (!normalizeCopilotInput(input)) process.exit(0);
+process.on("exit", () => startUpdaterIfDue());
 
 // UserPromptExpansion (the /acp-* terminal commands) owns its own
 // no-credential message — "/acp-connect first", not the tool-call floors
@@ -1694,6 +1818,12 @@ async function runLocal(input) {
     audit({ ts: new Date().toISOString(), event: "post", client: ACP_CLIENT, tool: input.tool_name });
     return;
   }
+  // Null except on a fresh session start; joins whatever that run prints, so
+  // stdout stays one JSON object.
+  const updateLine = claimUpdateNotice();
+  const emit = (obj) => process.stdout.write(JSON.stringify(
+    updateLine ? { ...obj, systemMessage: [obj.systemMessage, updateLine].filter(Boolean).join("\n") } : obj,
+  ));
   let policy = { default: "allow", rules: {} };
   try {
     policy = JSON.parse(readFileSync(join(ACP_DIR, "policy.json"), "utf8"));
@@ -1706,9 +1836,9 @@ async function runLocal(input) {
   if (!ENGINE) {
     audit({ ts: new Date().toISOString(), event: "pre", client: ACP_CLIENT, tool: input.tool_name,
             decision: "allow", source: "fail-open", reason: "local engine unavailable (~/.acp/decide.mjs)" });
-    process.stdout.write(JSON.stringify({
+    emit({
       systemMessage: "[ACP·local] ⚠ decision engine unavailable (~/.acp/decide.mjs) — this call ran UNGOVERNED and was allowed. Re-run the installer to restore it.",
-    }));
+    });
     return;
   }
   const { decide } = ENGINE;
@@ -1725,24 +1855,26 @@ async function runLocal(input) {
                                                   effectiveLines: d.contextGuard.effectiveLines, estTokens: d.contextGuard.estTokens,
                                                   maxLines: d.contextGuard.maxLines } } : {}) });
   if (d.decision === "deny") {
-    process.stdout.write(JSON.stringify({
+    emit({
       hookSpecificOutput: { hookEventName: "PreToolUse", permissionDecision: "deny", permissionDecisionReason: `[ACP] ${d.reason}` },
       systemMessage: `[ACP·local] Blocked: ${d.reason}`,
-    }));
+    });
   } else if (d.decision === "ask") {
     // Same harness quirk as the cloud path: Codex's parser only acts on
     // "deny", so ask → deny with the fix in the message (edit the local
     // policy, re-run). No dashboard link — there is no dashboard in local.
     if (CANT_ASK) {
-      process.stdout.write(JSON.stringify({
+      emit({
         hookSpecificOutput: { hookEventName: "PreToolUse", permissionDecision: "deny", permissionDecisionReason: `[ACP] ${d.reason}` },
         systemMessage: `[ACP·local] Requires review (${d.reason}) — ${CANT_ASK_NAME} can't ask mid-run, so the call is blocked. To allow it, set the rule in ~/.acp/policy.json and re-run.`,
-      }));
+      });
     } else {
-      process.stdout.write(JSON.stringify({
+      emit({
         hookSpecificOutput: { hookEventName: "PreToolUse", permissionDecision: "ask", permissionDecisionReason: `[ACP] ${d.reason}` },
-      }));
+      });
     }
+  } else if (updateLine) {
+    emit({});
   }
   // allow → no output (silent allow, still logged to audit.jsonl)
 }
@@ -1870,9 +2002,10 @@ function firstNoticeOfClassThisSession(text) {
  * minGoodVersion in the attest body); this hook compares them with its own
  * version and says so — once per 24h across all events, on stderr and on
  * the event's existing notice channel; below the minimum supported version
- * the human also sees it at every fresh SessionStart. Advisory only: it never downloads,
+ * the human also sees it at every fresh SessionStart. Advisory only: the notice never downloads,
  * never executes, never blocks, adds no await before the verdict, and
- * touches nothing but ~/.acp/.stale-notice. Canonical copy of the logic
+ * touches nothing but ~/.acp/.stale-notice (starting the background updater
+ * is separate: startUpdaterIfDue above). Canonical copy of the logic
  * lives in lib/staleNotice.mjs for the test suite — keep both in sync. */
 const STALE_NOTICE_MARKER = join(ACP_DIR, ".stale-notice");
 const STALE_NOTICE_TTL_MS = 24 * 60 * 60 * 1000;
@@ -1977,10 +2110,7 @@ function localMarketplaceVersion() {
 // ~/.claude/plugins/) is only upgraded by `claude plugin update`; the
 // installer's `plugin install` is a no-op on an installed plugin
 // (acp-install#64). A standalone ~/.acp/govern.mjs is refreshed by acp-update.
-const UPDATE_CMD = (
-  (typeof process.env.CLAUDE_PLUGIN_ROOT === "string" && process.env.CLAUDE_PLUGIN_ROOT.trim())
-  || /[\\/]\.claude[\\/]plugins[\\/]/.test(fileURLToPath(import.meta.url))
-) ? "claude plugin update agentic-control-plane@acp — then restart Claude Code" : "acp-update";
+const UPDATE_CMD = FROM_PLUGIN_DIR ? "claude plugin update agentic-control-plane@acp — then restart Claude Code" : "acp-update";
 
 /** Headers (any hook response) and/or the attest body fields → the notice
  *  line, already written to stderr, or null. Sync, never throws. The
@@ -1999,6 +2129,7 @@ function staleHookNotice(res, data) {
 function staleHookNoticeDetail(res, data, { forceBelowMin = false } = {}) {
   try {
     const fromHeaders = readVersionHeaders(res);
+    latestFromHeaders = fromHeaders.latest;
     const gatewayLatest = fromHeaders.latest
       ?? (typeof data?.latestVersion === "string" && data.latestVersion.trim() ? data.latestVersion.trim() : null);
     const latest = newerOf(gatewayLatest, localMarketplaceVersion());
@@ -2443,6 +2574,8 @@ async function handlePreToolUse() {
       // fail-posture handler below.
       res = await askPolicy(RETRY_ATTEMPT_MS);
     }
+    // Read here too: a refused call never reaches staleHookNotice below.
+    latestFromHeaders = readVersionHeaders(res).latest;
     if (!res.ok) {
       // A 4xx carrying a decision body IS the verdict, not an outage: the
       // gateway answers rate-limit denies (429) and invalid-tool denies
@@ -3057,10 +3190,11 @@ async function handleSessionStart() {
   let upgradeOnce = null;
   let staleHuman = null;
   const finish = () => {
+    // What the updater did goes right after the ledger flush.
     // Human channel, in order: ledger flush, #1351 catch_up, the stale-hook
     // line, the human-worded upgrade line (at most once per 24h), then the daily offer. One JSON
     // object however many apply (#51).
-    const systemMessage = [flushNotice, catchUp, staleHuman, upgradeOnce, offer].filter(Boolean).join("\n");
+    const systemMessage = [flushNotice, claimUpdateNotice(), catchUp, staleHuman, upgradeOnce, offer].filter(Boolean).join("\n");
     if (context || systemMessage) {
       process.stdout.write(JSON.stringify({
         ...(context ? { hookSpecificOutput: { hookEventName: "SessionStart", additionalContext: context } } : {}),
