@@ -146,7 +146,11 @@ Checks that this copy of the hook and the `decide.mjs` beside it load and give t
 
 ## Updater (not switched on yet)
 
-`bin/acp-updater.mjs` is included in this repository but is not switched on: nothing starts it, and it trusts no signing key, so `--auto-run` changes nothing and `--status` says updates are not set up. The rest of this section describes how it works with a trusted key.
+`bin/acp-updater.mjs` is included in this repository but is not switched on: it trusts no signing key, so `--auto-run` changes nothing and `--status` says updates are not set up. The rest of this section describes how it works with a trusted key.
+
+From v0.36.8 the hook can start it in the background. When `~/.acp/bin/acp-update` (`acp-update.cmd` on Windows) and `~/.acp/update.json` both exist, and that file does not say `"auto": false`, the hook runs `acp-update --auto-run` at most once every 24 hours, or every hour while ACP's answers name a newer version. It starts it as the hook exits, after the verdict is written, and never waits for it. The time of the last start is in `~/.acp/.update-check`. Nothing is started when `CI` is set, or by the copy Claude Code runs from its plugin directory, which Claude Code updates itself. After an update, an automatic return to the previous version or a failed check, the next new session shows one line, for example `[ACP] updated 0.36.5 to 0.37.0`; if several happened since, it shows the newest.
+
+The hook runs whatever is installed at that path and does not check what it is, so keep `update.json` only beside an `acp-update` that knows `--auto-run`. It reads only the `update.json` in your home directory: a machine-wide `"auto": false` (below) is applied by the updater after it has started, not by the hook.
 
 ```bash
 node bin/acp-updater.mjs --status              # installed and listed version, auto, pin, last result
