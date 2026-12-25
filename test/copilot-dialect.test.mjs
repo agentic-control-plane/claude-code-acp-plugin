@@ -26,6 +26,11 @@
 //      denied, in both shapes.
 //   i. No vendor-token injection under copilot (updatedInput is ignored by
 //      Copilot CLI and schema-checked by VS Code): an allow is a bare allow.
+//   j. Copilot's PascalCase PostToolUse carries the output in tool_result:
+//      text_result_for_llm when it is a string, else the serialized value.
+//      The older output fields still win when present.
+//   k. The Copilot registration is looked up under COPILOT_HOME when set —
+//      the stand-down in (f) follows it, and ~/.copilot no longer counts.
 //
 // Each test spawns the real hook exactly the way a harness does — JSON on
 // stdin — against a throwaway fixture HOME, with ACP_GOVERN_BASE pointed at
@@ -240,4 +245,63 @@ test("(i) an allow under copilot never injects updatedInput", async () => {
   const out = await runHook(cliPre({ tool_input: { command: "gh pr list" } }), COPILOT);
   assert.ok(!out || !out.hookSpecificOutput || out.hookSpecificOutput.updatedInput === undefined);
   assert.ok(!seen.some((s) => s.url.includes("scoped-tokens")), "no scoped-token request");
+});
+
+// Copilot CLI / shared harness, PascalCase PostToolUse payload.
+const cliPost = (overrides = {}) => ({
+  hook_event_name: "PostToolUse",
+  timestamp: "2026-12-22T10:00:00.000Z",
+  session_id: "sess-copilot-cli-post",
+  cwd: "/tmp",
+  tool_name: "Bash",
+  tool_input: { command: "cat notes.txt" },
+  tool_result: { result_type: "success", text_result_for_llm: "copilot-output-marker" },
+  ...overrides,
+});
+
+test("(j) Copilot's PostToolUse tool_result.text_result_for_llm reaches the gateway as tool_output", async () => {
+  await runHook(cliPost(), COPILOT);
+  const req = seen.find((s) => s.url === "/govern/tool-output");
+  assert.ok(req, "expected a request to /govern/tool-output");
+  assert.equal(req.body.tool_name, "Bash");
+  assert.deepEqual(req.body.tool_input, { command: "cat notes.txt" });
+  assert.equal(req.body.tool_output, "copilot-output-marker");
+  assert.match(String(req.client), /^copilot\//);
+});
+
+test("(j) a tool_result without a text_result_for_llm string is serialized", async () => {
+  const result = { result_type: "failure", detail: "copilot-output-marker" };
+  await runHook(cliPost({ tool_result: result }), COPILOT);
+  const req = seen.find((s) => s.url === "/govern/tool-output");
+  assert.ok(req, "expected a request to /govern/tool-output");
+  assert.equal(req.body.tool_output, JSON.stringify(result));
+});
+
+test("(j) an existing output field still wins over tool_result", async () => {
+  await runHook(cliPost({ tool_response: "from-tool-response" }), COPILOT);
+  const req = seen.find((s) => s.url === "/govern/tool-output");
+  assert.ok(req, "expected a request to /govern/tool-output");
+  assert.equal(req.body.tool_output, "from-tool-response");
+});
+
+test("(k) the stand-down follows COPILOT_HOME when it is set", async () => {
+  const copilotHome = join(HOME, "copilot-home");
+  try {
+    mkdirSync(join(copilotHome, "hooks"), { recursive: true });
+    writeFileSync(join(copilotHome, "hooks", "acp.json"), JSON.stringify({ version: 1, hooks: {} }));
+    const out = await runHook(vscodeShell("git push origin main"), { ACP_CLIENT: "claude-code-plugin", COPILOT_HOME: copilotHome });
+    assert.equal(out, null, "expected no output from the standing-down hook");
+    assert.equal(seen.length, 0, "expected no gateway request");
+  } finally {
+    rmSync(copilotHome, { recursive: true, force: true });
+  }
+});
+
+test("(k) with COPILOT_HOME set, a registration left in ~/.copilot does not cause a stand-down", async () => {
+  writeCopilotRegistration();
+  const copilotHome = join(HOME, "copilot-home-empty");
+  await runHook(vscodeShell("git push origin main"), { ACP_CLIENT: "claude-code-plugin", COPILOT_HOME: copilotHome });
+  const req = seen.find((s) => s.url === "/govern/tool-use");
+  assert.ok(req, "expected the Claude registration to govern the call");
+  assert.equal(req.body.tool_name, "Bash");
 });
