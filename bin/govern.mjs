@@ -930,7 +930,8 @@ const VSCODE_TOOL_ALIASES = {
   runSubagent: "Agent", search_subagent: "Agent", execution_subagent: "Agent",
 };
 const VSCODE_INPUT_KEYS = { filePath: "file_path", oldString: "old_string", newString: "new_string" };
-const COPILOT_REGISTRATION = join(homedir(), ".copilot", "hooks", "acp.json");
+// Copilot reads $COPILOT_HOME/hooks when COPILOT_HOME is set, else ~/.copilot/hooks.
+const COPILOT_REGISTRATION = join(process.env.COPILOT_HOME || join(homedir(), ".copilot"), "hooks", "acp.json");
 
 function isVsCodeDialect(input) {
   const name = input?.tool_name;
@@ -2851,7 +2852,13 @@ function collectTranscriptUsage(path) {
 async function handlePostToolUse() {
   let outputStr = "";
   try {
-    const out = input.tool_response ?? input.tool_output ?? input.output;
+    let out = input.tool_response ?? input.tool_output ?? input.output;
+    // Copilot's shared harness (CLI, and VS Code off the Local format) puts
+    // the output in tool_result: { result_type, text_result_for_llm }.
+    if (out === undefined || out === null) {
+      const tr = input.tool_result;
+      out = tr && typeof tr === "object" && typeof tr.text_result_for_llm === "string" ? tr.text_result_for_llm : tr;
+    }
     if (typeof out === "string") outputStr = out;
     else if (out !== undefined && out !== null) outputStr = JSON.stringify(out);
   } catch {
