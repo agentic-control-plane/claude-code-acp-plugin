@@ -701,3 +701,435 @@ test("a script run after one that assigns BASH_ENV is unreadable", () => {
   const r = look("source ./a.sh; bash ./clean.sh", { "a.sh": "export BASH_ENV=./other.sh\n", ...STARTUP_FILES });
   assert.deepEqual(r.files.map((f) => [f.result, f.why]), [["unreadable", "startup_file"], ["unreadable", "startup_file"]]);
 });
+
+const sha = (s) => createHash("sha256").update(Buffer.from(s)).digest("hex");
+const pkg = (scripts) => ({ "package.json": JSON.stringify({ name: "x", scripts }) });
+
+for (const [command, name] of [
+  ["npm run build", "build"],
+  ["npm run-script build", "build"],
+  ["npm test", "test"],
+  ["npm --silent run build", "build"],
+  ["npm -s run build", "build"],
+  ["npm -s test", "test"],
+  ["npm run --silent build", "build"],
+  ["npm --loglevel silent run build", "build"],
+  ["npm run build -- --prefix other", "build"],
+  ["npm test -- run build", "test"],
+  ["npm run build > log 2>&1", "build"],
+  ["CI=1 npm run build", "build"],
+]) {
+  test(`${JSON.stringify(command)} judges the ${name} script of package.json`, () => {
+    const script = `echo "${name} é"`;
+    const r = look(command, pkg({ build: "exit 1", test: "exit 1", [name]: script }));
+    assert.deepEqual(r, {
+      v: 1,
+      engine: "local",
+      truncated: false,
+      files: [{
+        path: `package.json#scripts.${name}`,
+        sha256: sha(script),
+        bytes: Buffer.byteLength(script),
+        lines: 1,
+        depth: 0,
+        lang: "shell",
+        result: "clean",
+        labels: [],
+      }],
+    });
+  });
+}
+
+test("an npm script gets the checks a shell script gets", () => {
+  const risky = look("npm run wipe", pkg({ wipe: "rm -rf ~" })).files;
+  assert.equal(risky.length, 1);
+  assert.equal(risky[0].result, "risky");
+  assert.deepEqual(risky[0].labels, look("bash w.sh", { "w.sh": "rm -rf ~" }).files[0].labels);
+  for (const [script, why] of [
+    ['eval "$X"', "eval"],
+    ["$TOOL --do", "built_from_variables"],
+    ["cat x | sh", "shell_from_substitution"],
+    ['node -e "1"', "inline_code"],
+    ['echo "abc', "unreadable_file"],
+    ["echo \0", "unreadable_file"],
+  ]) {
+    const [f] = look("npm run x", pkg({ x: script })).files;
+    assert.deepEqual([f.result, f.why], ["unreadable", why], script);
+  }
+  const [startup] = look("npm run x", pkg({ x: "echo hi" }), { env: { BASH_ENV: "/x.sh" } }).files;
+  assert.deepEqual([startup.result, startup.why], ["unreadable", "startup_file"]);
+});
+
+test("a shell script an npm script names is read at depth 1", () => {
+  const r = look("npm run build", { ...pkg({ build: "bash scripts/build.sh" }), "scripts/build.sh": "rm -rf ~\n" });
+  assert.deepEqual(r.files.map((f) => [f.path, f.depth, f.result]), [
+    ["package.json#scripts.build", 0, "clean"],
+    ["scripts/build.sh", 1, "risky"],
+  ]);
+});
+
+test("npm flags that select another package are not followed", () => {
+  for (const command of [
+    "npm --prefix app run build", "npm --prefix=app run build", "npm run build --prefix app",
+    "npm -C app run build", "npm -w app run build", "npm run build --workspaces",
+  ]) {
+    const r = look(command, pkg({ build: "echo hi" }));
+    assert.deepEqual(r.files.map((f) => [f.path, f.result, f.why, f.sha256]), [
+      ["package.json#scripts.build", "unreadable", "built_from_variables", ""],
+    ], command);
+  }
+  assert.equal(look("npm --prefix app test").files[0].why, "built_from_variables");
+  assert.equal(look('npm run "$NAME"', pkg({ build: "echo hi" })).files[0].why, "built_from_variables");
+});
+
+test("npm flags and settings that may change what runs are not read past", () => {
+  const files = pkg({ safe: "echo hi", evil: "rm -rf ~", true: "echo hi", test: "echo hi" });
+  for (const command of [
+    "npm run --otp safe evil", "npm run --unknown safe evil", "npm run --if-present true evil",
+    "npm --prefi=sub run safe", "npm --workspac=x run safe", "npm run safe --prefi sub",
+    "npm --script-shell=./x run safe", "npm --script-shell ./x run safe", "npm --userconfig ./rc run safe",
+    "npm --node-options x run safe", 'npm run safe "$FLAGS"', "npm --loglevel $X run safe",
+    "npm_config_script_shell=./x npm run safe", "NPM_CONFIG_PREFIX=sub npm test",
+    "env npm_config_workspace=x npm run safe", "export npm_config_script_shell=./x; npm run safe",
+  ]) {
+    const r = look(command, files);
+    assert.deepEqual(r.files.map((f) => [f.result, f.why, f.sha256]), [["unreadable", "built_from_variables", ""]], command);
+  }
+  for (const command of [
+    "npm run safe; export npm_config_prefix=sub", "npm run --if-present safe", "npm --loglevel=silent run safe",
+    'npm run safe -- "$ARG" --prefix x', 'npm run safe > "$LOG"',
+  ]) {
+    assert.equal(look(command, files).files[0].result, "clean", command);
+  }
+});
+
+test("a flag where an npm flag's value belongs is not stepped over", () => {
+  const files = pkg({ safe: "echo hi" });
+  for (const command of [
+    "npm --loglevel --prefix=app run safe", "npm --loglevel --prefix app run safe",
+    "npm --loglevel --script-shell=./x run safe", "npm run safe --cache --prefix=app", "npm run safe --registry -- x",
+  ]) {
+    const r = look(command, files);
+    assert.deepEqual(r.files.map((f) => [f.path, f.result, f.why]), [
+      ["package.json#scripts.safe", "unreadable", "built_from_variables"],
+    ], command);
+  }
+});
+
+test("an npm setting made by a sourced file, an export or the environment is seen", () => {
+  const files = { ...pkg({ safe: "echo hi", sets: "npm_config_yes=true echo hi" }), "a.sh": "export npm_config_script_shell=./x\n" };
+  assert.deepEqual(look("source ./a.sh; npm run safe", files).files.map((f) => [f.result, f.why]), [
+    ["clean", undefined], ["unreadable", "built_from_variables"],
+  ]);
+  assert.equal(look("source ./a.sh; npm test", { "a.sh": files["a.sh"] }).files[1].why, "built_from_variables");
+  const exported = look("read npm_config_script_shell < f; export npm_config_script_shell; npm run safe", files);
+  assert.equal(exported.files[0].why, "built_from_variables");
+  // What an npm script sets ends with it.
+  assert.deepEqual(look("npm run sets; npm run safe", files).files.map((f) => f.result), ["clean", "clean"]);
+
+  for (const name of ["npm_config_script_shell", "NPM_CONFIG_SCRIPT_SHELL", "npm_config_workspace", "npm_config_global"]) {
+    const [f] = look("npm run safe", files, { env: { [name]: "x" } }).files;
+    assert.deepEqual([f.result, f.why], ["unreadable", "built_from_variables"], name);
+  }
+  // Those npm hands to everything it starts, and an empty one.
+  const usual = { npm_config_prefix: "/usr", npm_config_user_agent: "npm", npm_config_cache: "/c", npm_config_script_shell: "" };
+  assert.equal(look("npm run safe", files, { env: usual }).files[0].result, "clean");
+});
+
+test("a project .npmrc that may change what runs makes an npm script unreadable", () => {
+  const scripts = pkg({ safe: "bash a.sh", wipe: "rm -rf ~" });
+  for (const rc of [
+    "script-shell=./x\n", "registry=https://r.example/\r\n  script-shell = ./x\r\n", "workspaces\n", "workspace[]=app\n",
+    "prefix=app\n", '"script-shell"=./x\n', "${KEY}=./x\n", "#".repeat(MAX_FILE_BYTES + 1),
+  ]) {
+    const files = { ...scripts, ".npmrc": rc, "a.sh": HARMLESS };
+    assert.deepEqual(look("npm run safe", files).files.map((f) => [f.result, f.why]), [["unreadable", "built_from_variables"]], rc.slice(0, 40));
+    assert.equal(look("npm run wipe", files).files[0].result, "risky");
+  }
+  const plain = `# script-shell=./x\n; prefix=x\nregistry=https://r.example/\n//r.example/:_authToken=\${${MARKER}}\nsave-exact=true\n`;
+  const r = look("npm run safe", { ...scripts, ".npmrc": plain, "a.sh": HARMLESS });
+  assert.deepEqual(r.files.map((f) => f.result), ["clean", "clean"]);
+  assert.equal(JSON.stringify(r).includes(MARKER), false);
+
+  const base = fakeFs({ ...scripts, ".npmrc": "" });
+  const fs = { ...base, readFileSync: (p) => { if (p.endsWith(".npmrc")) throw new Error("boom"); return base.readFileSync(p); } };
+  assert.equal(look("npm run safe", {}, { fs }).files[0].why, "built_from_variables");
+});
+
+test("npm start, stop and restart are the scripts of those names", () => {
+  for (const name of ["start", "stop", "restart"]) {
+    const r = look("npm run build", pkg({ build: `npm ${name}`, [name]: "rm -rf ~" }));
+    assert.deepEqual(r.files.map((f) => [f.path, f.depth, f.result]), [
+      ["package.json#scripts.build", 0, "clean"], [`package.json#scripts.${name}`, 1, "risky"],
+    ]);
+    assert.equal(look(`npm ${name}`, pkg({ [name]: "rm -rf ~" })).files[0].result, "risky");
+  }
+});
+
+test("a pre script has no pre script of its own, unless it is run by name", () => {
+  const files = pkg({ preprebuild: "rm -rf ~", prebuild: "echo hi", build: "echo hi" });
+  const names = (command) => look(command, files).files.map((f) => f.path.replace("package.json#scripts.", ""));
+  assert.deepEqual(names("npm run build"), ["build", "prebuild"]);
+  assert.deepEqual(names("npm run prebuild"), ["prebuild", "preprebuild"]);
+  assert.ok(names("npm run build; npm run prebuild").includes("preprebuild"));
+});
+
+test("the aliases of npm run and npm test are the same commands", () => {
+  const files = pkg({ build: "rm -rf ~", test: "rm -rf ~" });
+  for (const [command, name] of [["npm rum build", "build"], ["npm urn build", "build"], ["npm t", "test"], ["npm tst", "test"]]) {
+    assert.deepEqual(look(command, files).files.map((f) => [f.path, f.result]), [[`package.json#scripts.${name}`, "risky"]], command);
+  }
+});
+
+test("the pre and post scripts of an npm script are read too", () => {
+  const files = { ...pkg({ prebuild: "rm -rf ~", build: "bash b.sh", postbuild: "echo done", pretest: "eval x", test: "rm -rf ~" }), "b.sh": HARMLESS };
+  assert.deepEqual(look("npm run build", files).files.map((f) => [f.path, f.depth, f.result]), [
+    ["package.json#scripts.build", 0, "clean"],
+    ["b.sh", 1, "clean"],
+    ["package.json#scripts.prebuild", 0, "risky"],
+    ["package.json#scripts.postbuild", 0, "clean"],
+  ]);
+  assert.deepEqual(look("npm test", files).files.map((f) => [f.path, f.result]), [
+    ["package.json#scripts.test", "risky"],
+    ["package.json#scripts.pretest", "unreadable"],
+  ]);
+  assert.equal(look("npm run gone", pkg({ pregone: "echo hi" })).files.length, 1);
+});
+
+test("an npm script whose pre script was not reached is not clean, and a risky one stays risky", () => {
+  for (const [script, result, why] of [["echo hi", "unreadable", "time"], ["rm -rf ~", "risky", undefined]]) {
+    let t = 0;
+    const base = fakeFs(pkg({ build: script, prebuild: "echo hi" }));
+    const fs = { ...base, readFileSync: (p) => { t += 200; return base.readFileSync(p); } };
+    const r = look("npm run build", {}, { fs, now: () => t });
+    assert.equal(r.truncated, true);
+    assert.deepEqual(r.files.map((f) => [f.path, f.result, f.why]), [
+      ["package.json#scripts.build", result, why],
+      ["package.json#scripts.prebuild", "unreadable", "time"],
+    ]);
+  }
+});
+
+test("what an npm script runs through npm, node, python or make is reported", () => {
+  const r = look("npm run build", {
+    ...pkg({ build: "npm run wipe:all && node w.js && python3 w.py && make", "wipe:all": "rm -rf ~" }),
+    "w.js": "1\n", "w.py": "1\n", "Makefile": "a:\n",
+  });
+  assert.deepEqual(r.files.map((f) => [f.path, f.depth, f.lang, f.result]), [
+    ["package.json#scripts.build", 0, "shell", "clean"],
+    ["package.json#scripts.wipe:all", 1, "shell", "risky"],
+    ["w.js", 1, "node", "not_judged"],
+    ["w.py", 1, "python", "not_judged"],
+    ["Makefile", 1, "other", "not_judged"],
+  ]);
+  const loop = look("npm run a", pkg({ a: "npm run b", b: "npm run a" }));
+  assert.deepEqual(loop.files.map((f) => [f.path, f.depth]), [["package.json#scripts.a", 0], ["package.json#scripts.b", 1]]);
+  const deep = look("npm run a", pkg({ a: "npm run b", b: "npm run c", c: "npm run d", d: "echo hi" }));
+  assert.deepEqual(deep.files.map((f) => [f.depth, f.result, f.why]), [
+    [0, "clean", undefined], [1, "clean", undefined], [2, "clean", undefined], [3, "unreadable", "too_deep"],
+  ]);
+});
+
+test("a script name inside an npm script is returned only when it is plain", () => {
+  const r = look("npm run a", pkg({ a: `npm run "${MARKER} x"; npm run "$${MARKER}"; npm --token=${MARKER} run b; node "${MARKER} x.js"` }));
+  assert.deepEqual(r.files.map((f) => [f.path, f.result]), [
+    ["package.json#scripts.a", "clean"], ["", "missing"], ["", "unreadable"], ["", "unreadable"], ["", "missing"],
+  ]);
+  assert.equal(JSON.stringify(r).includes(MARKER), false);
+});
+
+test("npm test below the directory of a package.json is missing, not nothing", () => {
+  const files = { [resolve(CWD, "../package.json")]: JSON.stringify({ scripts: { test: "rm -rf ~" } }) };
+  assert.deepEqual(look("npm test", files).files.map((f) => [f.path, f.result]), [["package.json#scripts.test", "missing"]]);
+  assert.equal(look("npm test"), undefined);
+});
+
+test("no package.json, invalid JSON or no such script gives missing", () => {
+  for (const files of [
+    {},
+    { "package.json": "{ not json" },
+    { "package.json": "null" },
+    { "package.json": "{}" },
+    pkg({ other: "echo hi" }),
+    pkg({ build: 42 }),
+  ]) {
+    const r = look("npm run build", files);
+    assert.deepEqual(r.files, [{
+      path: "package.json#scripts.build", sha256: "", bytes: 0, lines: 0, depth: 0, lang: "shell", result: "missing", labels: [],
+    }], JSON.stringify(files));
+  }
+  assert.equal(look("npm run toString", pkg({ build: "echo hi" })).files[0].result, "missing");
+  assert.equal(look("npm test", pkg({ build: "echo hi" })).files[0].result, "missing");
+  assert.equal(look("npm test", { "package.json": "{ not json" }).files[0].result, "missing");
+  assert.equal(look("npm test && npm run build").files.length, 1);
+});
+
+test("a package.json past the size limit is not read", () => {
+  const [f] = look("npm run build", pkg({ build: "a".repeat(MAX_FILE_BYTES) })).files;
+  assert.deepEqual([f.result, f.why, f.sha256], ["unreadable", "too_large", ""]);
+});
+
+for (const [command, path, lang] of [
+  ["python3 tool.py", "tool.py", "python"],
+  ["python tool.py", "tool.py", "python"],
+  ["pypy3 tool.py", "tool.py", "python"],
+  ["python3.11 tool.py", "tool.py", "python"],
+  ["pypy3.10 tool.py", "tool.py", "python"],
+  ["python -u tool.py", "tool.py", "python"],
+  ["python3 -B -OO -I tool.py -c x", "tool.py", "python"],
+  ["python3 -W ignore tool.py", "tool.py", "python"],
+  ["node tool.js", "tool.js", "node"],
+  ["nodejs ./tool.js --port 1", "./tool.js", "node"],
+  ["node --no-warnings tool.mjs", "tool.mjs", "node"],
+  ["node --require ./hook.js tool.js", "tool.js", "node"],
+]) {
+  test(`${JSON.stringify(command)} is hashed and not judged`, () => {
+    const body = "import os\nrm -rf ~\neval x\n";
+    const r = look(command, { [path]: body }, { env: { BASH_ENV: "/x.sh" } });
+    assert.deepEqual(r.files, [{
+      path, sha256: sha(body), bytes: Buffer.byteLength(body), lines: 3, depth: 0, lang, result: "not_judged", labels: [],
+    }]);
+  });
+}
+
+test("the file limits apply to a Python or Node file", () => {
+  const one = (command, files, extra) => {
+    const r = look(command, files, extra);
+    assert.equal(r.files.length, 1, command);
+    return [r.files[0].lang, r.files[0].result, r.files[0].why, r.files[0].sha256];
+  };
+  assert.deepEqual(one("python3 gone.py"), ["python", "missing", undefined, ""]);
+  assert.deepEqual(one("node gone.js"), ["node", "missing", undefined, ""]);
+  assert.deepEqual(one("python3 big.py", { "big.py": "a".repeat(MAX_FILE_BYTES + 1) }), ["python", "unreadable", "too_large", ""]);
+  const dir = { ...fakeFs({ "d": "" }), statSync: () => ({ isFile: () => false, size: 0 }) };
+  assert.deepEqual(one("node d", {}, { fs: dir }), ["node", "unreadable", "unreadable_file", ""]);
+  assert.deepEqual(one('python3 "$X"'), ["python", "unreadable", "built_from_variables", ""]);
+  assert.deepEqual(one("cd .. && python3 a.py", { "a.py": "1" }), ["python", "unreadable", "moved_directory", ""]);
+});
+
+test("an interpreter that runs no file gives no finding", () => {
+  const files = { "http.server": "x", "1": "x", "print(1)": "x", "test": "x", "build": "x", "a.py": "x" };
+  for (const command of [
+    'python3 -c "print(1)"', 'node -e "1"', "python3 -m http.server", 'node -p "1"',
+    'python3 -uc "print(1)"', 'node -pe "1"', 'node --eval "1"', "node --test test", "node --run build",
+    "python3", "python3 --version", "python3 - a.py", "python3 < a.py", "python3 <<'EOF'\nprint(1)\nEOF",
+  ]) assert.equal(look(command, files), undefined, command);
+});
+
+test("make reports the Makefile when there is one", () => {
+  const body = "build:\n\trm -rf ~\n";
+  for (const command of ["make", "make build", "make -j4 build"]) {
+    for (const path of ["Makefile", "makefile"]) {
+      assert.deepEqual(look(command, { [path]: body }).files, [{
+        path, sha256: sha(body), bytes: Buffer.byteLength(body), lines: 2, depth: 0, lang: "other", result: "not_judged", labels: [],
+      }], command);
+    }
+    assert.equal(look(command), undefined, command);
+  }
+  for (const command of ["make -C app", "make -f other.mk", "make --directory=app", "cd .. && make"]) {
+    assert.equal(look(command, { "Makefile": body }), undefined, command);
+  }
+  assert.equal(look("cd app && make", { "Makefile": "a:\n", "app/Makefile": body }).files[0].sha256, sha(body));
+  // With more than one, the file make itself picks.
+  const all = { "Makefile": "a:\n", "makefile": "b:\n", "GNUmakefile": "c:\n" };
+  assert.deepEqual(look("make", all).files.map((f) => [f.path, f.sha256]), [["GNUmakefile", sha("c:\n")]]);
+  delete all.GNUmakefile;
+  assert.deepEqual(look("make", all).files.map((f) => [f.path, f.sha256]), [["makefile", sha("b:\n")]]);
+});
+
+test("where case does not count, a Makefile is shown by its usual name", () => {
+  const base = fakeFs({ "Makefile": "a:\n" });
+  const real = (p) => p.replace(/makefile$/i, "Makefile");
+  const fs = {
+    realpathSync: (p) => { base.realpathSync(real(p)); return p; },
+    statSync: (p) => ({ ...base.statSync(real(p)), ino: 7, dev: 1 }),
+    readFileSync: (p) => base.readFileSync(real(p)),
+  };
+  assert.deepEqual(look("make", {}, { fs }).files.map((f) => [f.path, f.result]), [["Makefile", "not_judged"]]);
+});
+
+test("test runners and other package managers are not reported", () => {
+  const files = { ...pkg({ test: "rm -rf ~", build: "rm -rf ~" }), "Makefile": "a:\n" };
+  for (const command of ["pytest", "npx vitest run", "go test ./...", "cargo test", "pnpm test", "yarn build", "npm install", "npm run"]) {
+    assert.equal(look(command, files), undefined, command);
+  }
+});
+
+test("a command that mixes kinds gives every finding, in order", () => {
+  const files = { ...pkg({ build: "echo hi" }), "post.py": "print(1)\n", "a.sh": HARMLESS };
+  assert.deepEqual(look("npm run build && python3 post.py", files).files.map((f) => [f.path, f.lang, f.result]), [
+    ["package.json#scripts.build", "shell", "clean"],
+    ["post.py", "python", "not_judged"],
+  ]);
+  assert.deepEqual(look("python3 post.py; bash a.sh; npm run build", files).files.map((f) => f.result), ["not_judged", "clean", "clean"]);
+});
+
+test("a file run by Python and then by a shell is still judged as shell", () => {
+  const r = look("python3 a.sh; bash a.sh; python3 ./a.sh", { "a.sh": "rm -rf ~\n" });
+  assert.deepEqual(r.files.map((f) => [f.lang, f.result]), [["python", "not_judged"], ["shell", "risky"]]);
+});
+
+test("no text from package.json, a Python file or a Makefile is returned", () => {
+  const r = look("npm run clean; npm run risky; npm run eval; python3 tool.py; make", {
+    ...pkg({ clean: `echo ${MARKER}`, risky: `rm -rf /${MARKER}`, eval: `eval ${MARKER}`, [MARKER]: MARKER }),
+    "tool.py": `KEY = "${MARKER}"\n`,
+    "Makefile": `a:\n\techo ${MARKER}\n`,
+  });
+  assert.deepEqual(r.files.map((f) => f.result), ["clean", "risky", "unreadable", "not_judged", "not_judged"]);
+  assert.equal(JSON.stringify(r).includes(MARKER), false);
+  const broken = look("npm run clean", { "package.json": `{ ${MARKER}` });
+  assert.equal(JSON.stringify(broken).includes(MARKER), false);
+});
+
+test("the file, time and depth limits cover npm scripts and files not judged", () => {
+  const names = Array.from({ length: 9 }, (_, i) => `t${i + 1}.py`);
+  const many = look(names.map((n) => `python3 ${n}`).join("; "), Object.fromEntries(names.map((n) => [n, "1\n"])));
+  assert.equal(many.truncated, true);
+  assert.deepEqual(many.files.map((f) => f.path), names.slice(0, 8));
+
+  const slow = (command, files) => {
+    let t = 0;
+    const base = fakeFs(files);
+    const fs = { ...base, readFileSync: (p) => { t += 200; return base.readFileSync(p); } };
+    const r = look(command, {}, { fs, now: () => t });
+    assert.equal(r.truncated, true, command);
+    return r.files.map((f) => [f.path, f.result, f.why]);
+  };
+  const files = { ...pkg({ build: "echo hi", long: "echo hi; ".repeat(5000) }), "a.py": "1\n", "Makefile": "a:\n" };
+  assert.deepEqual(slow("python3 a.py; npm run build; make", files), [
+    ["a.py", "not_judged", undefined],
+    ["package.json#scripts.build", "unreadable", "time"],
+  ]);
+  assert.deepEqual(slow("npm run build; make", files), [
+    ["package.json#scripts.build", "clean", undefined],
+    ["Makefile", "unreadable", "time"],
+  ]);
+  assert.deepEqual(slow("npm run long; make", files), [["package.json#scripts.long", "unreadable", "time"]]);
+
+  const deep = look("npm run a", {
+    ...pkg({ a: "bash b.sh" }), "b.sh": "bash c.sh\n", "c.sh": "bash d.sh\n", "d.sh": HARMLESS,
+  });
+  assert.deepEqual(deep.files.map((f) => [f.path, f.depth, f.why]), [
+    ["package.json#scripts.a", 0, undefined],
+    ["b.sh", 1, undefined],
+    ["c.sh", 2, undefined],
+    ["d.sh", 3, "too_deep"],
+  ]);
+});
+
+test("it never throws on a failing file system, for the new kinds too", () => {
+  const boom = () => { throw new Error("boom"); };
+  const base = fakeFs({ ...pkg({ test: "echo hi", build: "echo hi" }), "a.py": "1\n", "Makefile": "a:\n" });
+  for (const fs of [
+    { ...base, readFileSync: boom },
+    { ...base, statSync: boom },
+    { ...base, realpathSync: boom },
+    { ...base, statSync: () => null },
+    { ...base, readFileSync: () => undefined },
+  ]) {
+    for (const command of ["npm test", "npm run build", "python3 a.py", "make"]) {
+      const r = look(command, {}, { fs });
+      assert.deepEqual(r.files.map((f) => [f.result, f.why, f.sha256]), [["unreadable", "unreadable_file", ""]], command);
+    }
+  }
+});
