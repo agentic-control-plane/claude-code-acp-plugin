@@ -22,6 +22,7 @@
 // Outcome categories — keep the prefixes distinct so a user can tell
 // at-a-glance what happened:
 //   "[ACP] Denied by policy: ..."            (policy said no — all tiers)
+//   "[ACP] Held for your approval: ACP-..."  (waiting on a human — summary and link follow)
 //   "[ACP] ⚠ UNGOVERNED: gateway unreachable" (interactive lapse — proceeded, logged)
 //   "[ACP] Gateway unreachable ... stays blocked" (unattended tier fail-closed)
 //
@@ -598,7 +599,7 @@ const ACP_GOVERN = ACP_DEV_BASE ?? resolveAcpBase(
 // hook is also installed standalone (~/.acp/govern.mjs) with no plugin.json
 // beside it. Agreement with plugin.json / marketplace.json is enforced by
 // scripts/validate-manifest.mjs and test/plugin-version.test.mjs.
-const PLUGIN_VERSION = "0.36.7";
+const PLUGIN_VERSION = "0.36.9";
 
 // Self-check (`govern.mjs --self-check`): does THIS copy of the hook, with
 // the decide.mjs beside it, load and give the expected verdicts? Each fixed
@@ -2172,7 +2173,9 @@ async function handlePreToolUse() {
         permissionDecision: "deny",
         permissionDecisionReason: `[ACP] Denied by policy: ${reason}\n\n${steer}`,
       },
-      systemMessage: [recoveryLine, `[ACP] Denied by policy: ${reason}`].filter(Boolean).join("\n"),
+      // The reason is written for the agent; a person with a hold to decide
+      // gets one line instead: the code, what is held, and where to decide.
+      systemMessage: [recoveryLine, heldLine(held) ?? `[ACP] Denied by policy: ${reason}`].filter(Boolean).join("\n"),
     }));
     process.exit(0);
   }
@@ -3370,6 +3373,28 @@ function approvalMeta(verdict) {
       ? stripControl(verdict.approval_summary).slice(0, 90)
       : null,
   };
+}
+
+// The one line a person reads for a held call. Returns null when the summary,
+// an https link or a code is missing, so the caller keeps its full message.
+// stripControl leaves tab and newline alone, hence the \s passes here.
+// The summary quotes the agent's own call, so a URL inside it is defanged:
+// the approval link is the only full URL on the line. Zero-width characters
+// go first, so they cannot split a "://" or pass for a summary.
+function heldLine(meta) {
+  if (!meta) return null;
+  const summary = stripControl(meta.summary).replace(/[\u200b-\u200f\u2060\ufeff]/g, "")
+    .replace(/\s+/g, " ").trim().replaceAll("://", "[:]//");
+  const link = stripControl(meta.url).replace(/\s+/g, "");
+  if (!summary || !link.startsWith("https://")) return null;
+  let url;
+  try { url = new URL(link); } catch { return null; }
+  // "https://known-host@other-host/" reads as the first and opens the second.
+  if (url.username || url.password) return null;
+  // A code that is not a short plain token is replaced by the id-derived one.
+  const code = /^[0-9A-Za-z-]{1,12}$/.test(meta.code) ? meta.code : approvalMeta({ approval_id: meta.id }).code;
+  if (!code) return null;
+  return `[ACP] Held for your approval: ACP-${code} · ${summary} · ${url.href}`;
 }
 
 // Records (or refreshes) one pending approval for this session. Called from
