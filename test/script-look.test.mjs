@@ -29,7 +29,7 @@ function fakeFs(files) {
 }
 
 const look = (command, files = {}, extra = {}) =>
-  lookInside("Bash", { command }, { cwd: CWD, home: HOME, engine: "local", now: () => 0, fs: fakeFs(files), ...extra });
+  lookInside("Bash", { command }, { cwd: CWD, home: HOME, engine: "local", now: () => 0, env: {}, fs: fakeFs(files), ...extra });
 
 test("the limits are the published ones", () => {
   assert.equal(MAX_FILE_BYTES, 262144);
@@ -64,7 +64,7 @@ test("a last line with no newline still counts", () => {
 
 for (const [command, path] of [
   ["bash -eux ./a.sh", "./a.sh"],
-  ["source env.sh", "env.sh"],
+  ["source ./setup.sh", "./setup.sh"],
   [". ./env.sh", "./env.sh"],
   ["./run.sh", "./run.sh"],
   ["X=1 sh a.sh", "a.sh"],
@@ -156,12 +156,12 @@ test("an output redirection before the path is not taken for the path", () => {
     "bash 2>> log a.sh",
     "bash 2>&1 a.sh",
     "bash &>log a.sh",
-    "source 2>/dev/null a.sh",
-    ". > log a.sh",
+    "source 2>/dev/null ./a.sh",
+    ". > log ./a.sh",
   ]) {
     const r = look(command, { "a.sh": "rm -rf ~\n", "log": HARMLESS });
     assert.equal(r.files.length, 1, command);
-    assert.equal(r.files[0].path, "a.sh", command);
+    assert.equal(r.files[0].path.replace("./", ""), "a.sh", command);
     assert.equal(r.files[0].result, "risky", command);
   }
   const nested = look("bash outer.sh", { "outer.sh": "bash 2>/dev/null inner.sh\n", "inner.sh": "rm -rf ~\n" });
@@ -309,10 +309,10 @@ test("a nested risky file is risky; the outer file stays clean", () => {
 
 test("every nested form is followed, in the order found", () => {
   const r = look("bash outer.sh", {
-    "outer.sh": "source one.sh\n. ./two.sh\n./three.sh && X=1 sh four.sh\n",
+    "outer.sh": "source ./one.sh\n. ./two.sh\n./three.sh && X=1 sh four.sh\n",
     "one.sh": HARMLESS, "two.sh": HARMLESS, "three.sh": HARMLESS, "four.sh": HARMLESS,
   });
-  assert.deepEqual(r.files.map((f) => f.path), ["outer.sh", "one.sh", "./two.sh", "./three.sh", "four.sh"]);
+  assert.deepEqual(r.files.map((f) => f.path), ["outer.sh", "./one.sh", "./two.sh", "./three.sh", "four.sh"]);
   assert.ok(r.files.every((f) => f.result === "clean"));
 });
 
@@ -442,7 +442,7 @@ test("a clock that jumps 200 ms after the first file gives truncated and why tim
 });
 
 test("the same file reached twice is read once", () => {
-  const r = look("bash a.sh; bash ./a.sh; source a.sh", { "a.sh": "bash b.sh\nbash b.sh\n", "b.sh": HARMLESS });
+  const r = look("bash a.sh; bash ./a.sh; source ./a.sh",{ "a.sh": "bash b.sh\nbash b.sh\n", "b.sh": HARMLESS });
   assert.deepEqual(r.files.map((f) => f.path), ["a.sh", "b.sh"]);
   assert.equal(r.truncated, false);
 });
@@ -464,7 +464,7 @@ test("inline code is not a file, but a script named inside it is found", () => {
 });
 
 test("only shell tools with a command are looked at", () => {
-  const opts = { cwd: CWD, home: HOME, engine: "local", now: () => 0, fs: fakeFs({ "deploy.sh": HARMLESS }) };
+  const opts = { cwd: CWD, home: HOME, engine: "local", now: () => 0, env: {}, fs: fakeFs({ "deploy.sh": HARMLESS }) };
   assert.equal(lookInside("Read", { command: "bash deploy.sh" }, opts), undefined);
   assert.equal(lookInside("Read", { file_path: "deploy.sh" }, opts), undefined);
   assert.equal(lookInside("Bash", {}, opts), undefined);
@@ -515,8 +515,8 @@ test("a word after a nested shell or source that is not a plain path is not retu
   });
   assert.deepEqual(second.files.map((f) => [f.path, f.depth, f.result, f.why]), [
     ["words.sh", 0, "clean", undefined],
-    ["", 1, "missing", undefined],
-    ["", 1, "missing", undefined],
+    ["", 1, "unreadable", "path_search"],
+    ["", 1, "unreadable", "path_search"],
     ["", 1, "missing", undefined],
     ["stdin.sh", 0, "unreadable", "shell_from_substitution"],
   ]);
@@ -640,4 +640,64 @@ test("past the time limit the walk stops, in a command and inside a script", () 
   ]);
   assert.equal(nested.files[0].sha256.length, 64);
   assert.equal(nested.files[1].sha256, "");
+});
+
+for (const command of ["source setup.sh", ". setup.sh", "builtin source setup.sh"]) {
+  test(`${JSON.stringify(command)} is unreadable: PATH is searched first`, () => {
+    const [f] = look(command, { "setup.sh": HARMLESS }).files;
+    assert.deepEqual([f.result, f.why, f.sha256], ["unreadable", "path_search", ""]);
+  });
+}
+
+test("source with no slash inside a script is unreadable", () => {
+  const r = look("bash a.sh", { "a.sh": ". setup.sh\n", "setup.sh": HARMLESS });
+  assert.deepEqual([r.files[1].result, r.files[1].why], ["unreadable", "path_search"]);
+});
+
+const STARTUP_FILES = { "clean.sh": HARMLESS, "other.sh": HARMLESS };
+
+for (const command of [
+  "BASH_ENV=./other.sh bash ./clean.sh",
+  "ENV=./other.sh sh ./clean.sh",
+  "env BASH_ENV=./other.sh bash ./clean.sh",
+  'env -i "BASH_ENV=./other.sh" bash ./clean.sh',
+  "export BASH_ENV=./other.sh; bash ./clean.sh",
+  "declare -x BASH_ENV=./other.sh && ./clean.sh",
+  "BASH_ENV=./other.sh\nbash ./clean.sh",
+  "BASH_ENV=./other.sh bash -c 'bash ./clean.sh'",
+  "bash -c 'export ENV=./other.sh; bash ./clean.sh'",
+]) {
+  test(`${JSON.stringify(command)} is unreadable: a startup file runs first`, () => {
+    const [f] = look(command, STARTUP_FILES).files;
+    assert.deepEqual([f.path, f.result, f.why], ["./clean.sh", "unreadable", "startup_file"]);
+  });
+}
+
+for (const command of [
+  "MY_ENV=./other.sh bash ./clean.sh",
+  "export BASH_ENV_FILE=x; bash ./clean.sh",
+  "echo ENV=prod; bash ./clean.sh",
+  "bash ./clean.sh ENV=prod",
+  "bash ./clean.sh; export BASH_ENV=./other.sh",
+]) {
+  test(`${JSON.stringify(command)} stays readable`, () => {
+    assert.equal(look(command, STARTUP_FILES).files[0].result, "clean");
+  });
+}
+
+for (const name of ["BASH_ENV", "ENV"]) {
+  test(`${name} set in the hook's environment makes a script unreadable`, () => {
+    const [f] = look("bash ./clean.sh", STARTUP_FILES, { env: { [name]: "/x.sh" } }).files;
+    assert.deepEqual([f.result, f.why], ["unreadable", "startup_file"]);
+  });
+}
+
+test("a script that assigns BASH_ENV is unreadable", () => {
+  const r = look("bash a.sh", { "a.sh": "export BASH_ENV=./other.sh\nbash ./clean.sh\n", ...STARTUP_FILES });
+  assert.deepEqual([r.files[0].result, r.files[0].why], ["unreadable", "startup_file"]);
+});
+
+test("a script run after one that assigns BASH_ENV is unreadable", () => {
+  const r = look("source ./a.sh; bash ./clean.sh", { "a.sh": "export BASH_ENV=./other.sh\n", ...STARTUP_FILES });
+  assert.deepEqual(r.files.map((f) => [f.result, f.why]), [["unreadable", "startup_file"], ["unreadable", "startup_file"]]);
 });
