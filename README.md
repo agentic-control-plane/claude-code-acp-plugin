@@ -1,27 +1,33 @@
 # Agentic Control Plane: Claude Code Plugin
 
-Checks every Claude Code tool call against your rules before it runs, and logs it. That covers `Bash`, `Read`, `Write`, `Edit`, `WebFetch` and all MCP tools. With `--local` the rules and the log stay on your machine. The default install connects a workspace, and they live there. Your tools and your workflow don't change.
-
-The check runs as a Claude Code hook on your machine. If hooks are switched off (`disableAllHooks`), nothing is checked.
+Claude Code can still read files. A force-push waits for your approval, and a few catastrophic commands such as `rm -rf /` are refused. Agentic Control Plane (ACP) checks calls to `Bash`, `Read`, `Write`, `Edit`, `WebFetch` and MCP tools through Claude Code hooks.
 
 Docs: [install guide + troubleshooting](https://agenticcontrolplane.com/integrations/claude-code) · [which Claude Code tools to deny out of the box](https://agenticcontrolplane.com/blog/which-claude-code-tools-to-deny-out-of-the-box) · [the Tool Surface Index](https://agenticcontrolplane.com/tool-surfaces) (every tool one Claude Code session declares, grouped by blast radius)
 
 ## One-command install
 
-```bash
-# Free, on-device, no account. Governs Claude Code locally:
-curl -sf https://agenticcontrolplane.com/install.sh | bash -s -- --local
-```
+Choose one command for macOS or Linux with Node.js. These commands select Claude Code only. [Inspect the installer or set up multiple agents](https://github.com/agentic-control-plane/acp-install).
 
-This installs the plugin plus the on-device engine and activates the hook. Every Claude Code tool call is checked against `~/.acp/policy.json` and logged to `~/.acp/audit.jsonl`. No account, nothing leaves your machine. Restart Claude Code and the hook is active.
-
-Want team policy across everyone's agents, verified identity, and the cost X-ray? Run it **without** `--local` and the installer opens your browser to provision a shared workspace instead:
+**Local, no account.** ACP checks `~/.acp/policy.json` and logs decisions on your machine. If `~/.acp/credentials` already exists, this machine stays connected and calls still go to that workspace, even with `--local`. If you connect a workspace later, the [buffered history](#offline-floor-and-local-ledger-v0160) uploads to it.
 
 ```bash
-curl -sf https://agenticcontrolplane.com/install.sh | bash
+curl -sf https://agenticcontrolplane.com/install.sh | bash -s -- --only=claude-code --local
 ```
 
-Already have the plugin? Run `/acp-connect` inside Claude Code to connect.
+**Connected, with shared policy and activity.** Approve the device in your browser. If you already have the plugin, use `/acp-connect` inside Claude Code instead.
+
+```bash
+curl -sf https://agenticcontrolplane.com/install.sh | bash -s -- --only=claude-code
+```
+
+## Verify your first call
+
+Restart Claude Code. Ask it to **run `pwd` using Bash**. Typing `pwd` directly into your terminal won’t exercise the hook.
+
+- **Local:** Run `tail ~/.acp/audit.jsonl` and look for the new Bash decision.
+- **Connected:** Look for the call in [Activity → Calls](https://cloud.agenticcontrolplane.com/activity).
+
+No call? Check whether `disableAllHooks` is set to `true`. That disables ACP too. A command can succeed without being checked; see [what happens if ACP is unreachable](#if-acp-is-unreachable).
 
 ## How it works
 
