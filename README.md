@@ -146,7 +146,11 @@ Checks that this copy of the hook and the `decide.mjs` beside it load and give t
 
 ## Updater (not switched on yet)
 
-`bin/acp-updater.mjs` is included in this repository but is not switched on: nothing starts it, and it trusts no signing key, so `--auto-run` changes nothing and `--status` says updates are not set up. The rest of this section describes how it works with a trusted key.
+`bin/acp-updater.mjs` is included in this repository but is not switched on: it trusts no signing key, so `--auto-run` changes nothing and `--status` says updates are not set up. The rest of this section describes how it works with a trusted key.
+
+From v0.36.11 the hook of a standalone install can start it in the background. When `~/.acp/acp-updater.mjs` (a copy of `bin/acp-updater.mjs`) and `~/.acp/update.json` both exist, and the settings file does not say `"auto": false`, the hook runs `acp-updater.mjs --auto-run` with Node at most once every 24 hours, or every hour while ACP's answers name a newer version. It starts it as the hook exits, after the verdict is written, and never waits for it. The time of the last start is in `~/.acp/.update-check`. Nothing is started when `CI` is set, or by the copy Claude Code runs from its plugin directory, which Claude Code updates itself. After an update, an automatic return to the previous version or a failed check, the next new session shows one line, for example `[ACP] updated 0.36.5 to 0.37.0`; if several happened since, it shows the newest.
+
+No installer places `~/.acp/acp-updater.mjs` yet, so on existing installs nothing is started. The hook never starts `~/.acp/bin/acp-update`, the command you run yourself: on existing installs that is a script that downloads and runs the installer without checking a signature. An install that places the updater should put `lib/acp-net.mjs` beside it as `~/.acp/acp-net.mjs`, or the updater does not use the proxy saved in `~/.acp/network.json`. The hook reads only `"auto"` in the `update.json` in your home directory: a `pin`, and a machine-wide `"auto": false` (below), are applied by the updater after it has started.
 
 ```bash
 node bin/acp-updater.mjs --status              # installed and listed version, auto, pin, last result
