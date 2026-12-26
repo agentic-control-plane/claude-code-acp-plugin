@@ -1658,18 +1658,15 @@ function updateCheckWaitMs(current, latest) {
   return compareSemver(current, latest) < 0 ? UPDATE_CHECK_NEWER_MS : UPDATE_CHECK_MS;
 }
 
-/** The updater under `acpDir` (`file`) and the fixed command that runs it.
- *  `cwd` is never the project, where a planted file could be picked up.
- *  Windows cannot run a .cmd file directly, so cmd.exe is named by its full
- *  path: neither ComSpec nor PATH picks the program. The .cmd is named
- *  relative to `cwd`, because cmd.exe would expand a %NAME% in a full path. */
-function updaterStart(acpDir, platform, join) {
-  if (platform === "win32") {
-    const file = join(acpDir, "bin", "acp-update.cmd");
-    return { file, command: "C:\\Windows\\System32\\cmd.exe", args: ["/d", "/s", "/c", '".\\bin\\acp-update.cmd --auto-run"'], cwd: acpDir, verbatim: true };
-  }
-  const file = join(acpDir, "bin", "acp-update");
-  return { file, command: file, args: ["--auto-run"], cwd: acpDir, verbatim: false };
+/** The updater under `acpDir` (`file`), and the arguments and directory for
+ *  running it with the node that runs this hook. Never `bin/acp-update`: on
+ *  existing installs that name is a script that downloads and runs the
+ *  installer without checking a signature, and ignores its arguments. Only
+ *  an install of the signed updater puts a file at this path.
+ *  `cwd` is never the project, where a planted file could be picked up. */
+function updaterStart(acpDir, join) {
+  const file = join(acpDir, "acp-updater.mjs");
+  return { file, args: [file, "--auto-run"], cwd: acpDir };
 }
 
 /** The newest line of update.log that a person should hear about, or null.
@@ -1699,7 +1696,7 @@ function updateEventText({ from, to, result }) {
   if (result === "updated") return `[ACP] updated ${from} to ${to}`;
   if (result === "rolled_back") return `[ACP] an update to ${to} failed its check after the switch; back on ${from}, nothing to do`;
   if (result === "revoked_restored") return `[ACP] ${from} was revoked; returned to ${to}, nothing to do`;
-  // `acp-update --rollback` records a failed check too, with a lower version.
+  // `acp-updater.mjs --rollback` records a failed check too, with a lower version.
   const what = compareSemver(to, from) < 0 ? "a return" : "an update";
   return `[ACP] ${what} to ${to} failed its check; still on ${from}, nothing to do`;
 }
@@ -1708,6 +1705,8 @@ function updateEventText({ from, to, result }) {
 const UPDATE_CHECK_MARKER = join(ACP_DIR, ".update-check");
 const UPDATE_NOTICE_MARKER = join(ACP_DIR, ".update-notice");
 const UPDATE_LOG_MAX_BYTES = 1024 * 1024;
+// The updater's own limit for update.json.
+const UPDATE_CONFIG_MAX_BYTES = 64 * 1024;
 
 // True when Claude Code owns this copy: it sets CLAUDE_PLUGIN_ROOT and runs
 // the hook from ~/.claude/plugins/, and updates that copy itself.
@@ -1719,20 +1718,27 @@ const FROM_PLUGIN_DIR = Boolean(
 // The version header of this run's response, when there was one.
 let latestFromHeaders = null;
 
-/** Start `acp-update --auto-run` when it is due. Runs as the hook exits, so
+/** Start `acp-updater.mjs --auto-run` when it is due. Runs as the hook exits, so
  *  the verdict is already written and the version header already read.
  *  Detached, no stdio, never waited for; any failure is silent and the next
  *  try is after the usual wait. */
 function startUpdaterIfDue() {
   try {
     if (FROM_PLUGIN_DIR || process.env.CI) return;
-    const config = JSON.parse(readFileSync(join(ACP_DIR, "update.json"), "utf8"));
+    const configPath = join(ACP_DIR, "update.json");
+    // Checked before the read: a named pipe here would hang the hook. A link to
+    // a regular file is fine, as it is for the updater, which applies the rest
+    // of the settings (`pin`, the machine-wide file).
+    const st = statSync(configPath);
+    if (!st.isFile() || st.size > UPDATE_CONFIG_MAX_BYTES) return;
+    const config = JSON.parse(readFileSync(configPath, "utf8"));
     if (typeof config !== "object" || config === null || Array.isArray(config) || config.auto === false) return;
-    const start = updaterStart(ACP_DIR, process.platform, join);
-    if (!existsSync(start.file)) return;
+    const start = updaterStart(ACP_DIR, join);
+    // Not a link: one could lead to the old bin/acp-update.
+    if (!lstatSync(start.file).isFile()) return;
     if (!shouldNoticeNow({ markerPath: UPDATE_CHECK_MARKER, ttlMs: updateCheckWaitMs(PLUGIN_VERSION, latestFromHeaders) })) return;
-    const child = spawn(start.command, start.args, {
-      cwd: start.cwd, detached: true, stdio: "ignore", windowsHide: true, windowsVerbatimArguments: start.verbatim,
+    const child = spawn(process.execPath, start.args, {
+      cwd: start.cwd, detached: true, stdio: "ignore", windowsHide: true,
     });
     child.on("error", () => { /* did not start */ });
     child.unref();
@@ -2065,7 +2071,10 @@ function shouldNoticeNow({ markerPath, now = Date.now(), ttlMs = STALE_NOTICE_TT
     try {
       last = Number(readFileSync(markerPath, "utf8").trim()) || 0;
     } catch { /* no marker yet */ }
-    if (last && now - last < ttlMs) return false;
+    // A time in the future (the clock was set back since) counts as no time at
+    // all, or nothing would be due until then. The minute is for another
+    // process that wrote its time just after this one took `now`.
+    if (last && last - now < 60_000 && now - last < ttlMs) return false;
     mkdirSync(ACP_DIR, { recursive: true });
     writeFileSync(markerPath, String(now));
     return true;

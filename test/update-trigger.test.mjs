@@ -1,4 +1,4 @@
-// The hook starts `~/.acp/bin/acp-update --auto-run` in the background at most
+// The hook starts `~/.acp/acp-updater.mjs --auto-run` in the background at most
 // once a day (once an hour when the response headers name a newer version),
 // never waits for it, and shows one line about what it did.
 //
@@ -6,24 +6,30 @@
 
 import { test } from "node:test";
 import assert from "node:assert/strict";
-import { spawn } from "node:child_process";
+import { spawn, spawnSync } from "node:child_process";
 import { createServer } from "node:http";
 import {
-  copyFileSync, existsSync, mkdirSync, mkdtempSync, readFileSync, realpathSync, rmSync, writeFileSync,
+  copyFileSync, existsSync, mkdirSync, mkdtempSync, readFileSync, realpathSync, rmSync, symlinkSync, writeFileSync,
 } from "node:fs";
 import { tmpdir } from "node:os";
 import { join, dirname, posix, win32 } from "node:path";
 import { fileURLToPath } from "node:url";
 import { newestUpdateEvent, updateCheckWaitMs, updateEventText, updaterStart } from "../lib/staleNotice.mjs";
+import { TRUSTED_KEYS } from "../bin/acp-updater.mjs";
 import "./_dev-base.mjs";
 
 const ROOT = join(dirname(fileURLToPath(import.meta.url)), "..");
 const GOVERN = join(ROOT, "bin", "govern.mjs");
+const UPDATER = join(ROOT, "bin", "acp-updater.mjs");
 const LOOPBACK = [127, 0, 0, 1].join(".");
 const HOUR = 60 * 60 * 1000;
 
 // Says who it is, then stays alive for 30 seconds.
-const SLEEPER = '#!/bin/sh\necho "$$|$#|$*|$(pwd)" >> "${0%/*}/../started"\nexec sleep 30\n';
+const SLEEPER = `import { appendFileSync } from "node:fs";
+const args = process.argv.slice(2);
+appendFileSync(new URL("./started", import.meta.url), [process.pid, args.length, args.join(" "), process.cwd()].join("|") + "\\n");
+setTimeout(() => {}, 30_000);
+`;
 
 const DENIED = { hook_event_name: "PreToolUse", tool_name: "Bash", tool_input: { command: "rm -rf ~" }, session_id: "s1", cwd: "/work" };
 const READ = { hook_event_name: "PreToolUse", tool_name: "Read", tool_input: { file_path: "README.md" }, session_id: "s1", cwd: "/work" };
@@ -46,12 +52,12 @@ const isAlive = (pid) => {
   try { process.kill(pid, 0); return true; } catch { return false; }
 };
 
-function makeHome(t, { config = '{"auto":true}', updater = SLEEPER, mode = 0o755, key = false, marker, log } = {}) {
+function makeHome(t, { config = '{"auto":true}', updater = SLEEPER, key = false, marker, log } = {}) {
   const home = realpathSync(mkdtempSync(join(tmpdir(), "acp-update-trigger-")));
   const acp = join(home, ".acp");
   mkdirSync(join(acp, "bin"), { recursive: true });
   if (config !== null) writeFileSync(join(acp, "update.json"), config);
-  if (updater !== null) writeFileSync(join(acp, "bin", "acp-update"), updater, { mode });
+  if (updater !== null) writeFileSync(join(acp, "acp-updater.mjs"), updater);
   if (key) writeFileSync(join(acp, "credentials"), "gsk_test_deadbeef\n");
   if (marker !== undefined) writeFileSync(join(acp, ".update-check"), String(marker));
   if (log !== undefined) writeFileSync(join(acp, "update.log"), log);
@@ -119,19 +125,10 @@ test("govern.mjs carries the update-trigger block of lib/staleNotice.mjs unchang
   assert.equal(block(GOVERN), block(join(ROOT, "lib", "staleNotice.mjs")).replace(/^export /gm, ""));
 });
 
-test("updaterStart: a fixed file with fixed arguments on each platform", () => {
-  assert.deepEqual(updaterStart("/Users/sam/.acp", "darwin", posix.join), {
-    file: "/Users/sam/.acp/bin/acp-update", command: "/Users/sam/.acp/bin/acp-update", args: ["--auto-run"], cwd: "/Users/sam/.acp", verbatim: false,
-  });
-  // cmd.exe expands %NAME% even inside quotes, so no part of the profile path
-  // may be in its command line.
-  for (const dir of ["C:\\Users\\Sam Lee\\.acp", "C:\\Users\\%TEMP% & x\\.acp"]) {
-    const start = updaterStart(dir, "win32", win32.join);
-    assert.deepEqual(start, {
-      file: `${dir}\\bin\\acp-update.cmd`, command: "C:\\Windows\\System32\\cmd.exe",
-      args: ["/d", "/s", "/c", '".\\bin\\acp-update.cmd --auto-run"'], cwd: dir, verbatim: true,
-    });
-    assert.equal(win32.resolve(start.cwd, ".\\bin\\acp-update.cmd"), start.file, "the file checked is the file started");
+test("updaterStart: one fixed file with one fixed argument, and never the old acp-update", () => {
+  for (const [dir, path] of [["/Users/sam/.acp", posix], ["C:\\Users\\Sam Lee\\.acp", win32], ["C:\\Users\\%TEMP% & x\\.acp", win32]]) {
+    const file = path.join(dir, "acp-updater.mjs");
+    assert.deepEqual(updaterStart(dir, path.join), { file, args: [file, "--auto-run"], cwd: dir });
   }
 });
 
@@ -145,7 +142,7 @@ test("updateCheckWaitMs: 24 hours, 1 hour when a newer version is named", () => 
 
 // ---- starting the updater --------------------------------------------------
 
-test("first run: writes the time, starts `acp-update --auto-run` once, and not again the same day", async (t) => {
+test("first run: writes the time, starts `acp-updater.mjs --auto-run` once, and not again the same day", async (t) => {
   const home = makeHome(t);
   const before = Date.now();
   assert.equal((await runHook(home, DENIED)).status, 0);
@@ -219,7 +216,7 @@ test("nothing is started, and the verdict is the same, when a condition is not m
 
   const homes = [];
   for (const [name, options, run] of [
-    ["no acp-update", { updater: null }],
+    ["no acp-updater.mjs", { updater: null }],
     ["no update.json", { config: null }],
     ["auto: false", { config: '{"auto":false}' }],
     ["unreadable JSON", { config: "{not json" }],
@@ -242,15 +239,118 @@ test("a start that fails is silent and leaves the verdict as it was", async (t) 
   const plain = await runHook(makeHome(t, { config: null, updater: null }), DENIED);
   const blocked = makeHome(t);
   mkdirSync(join(blocked, ".acp", ".update-check"));
+  const directory = makeHome(t, { updater: null });
+  mkdirSync(join(directory, ".acp", "acp-updater.mjs"));
   for (const [name, home] of [
-    ["not executable", makeHome(t, { mode: 0o644 })],
-    ["interpreter missing", makeHome(t, { updater: "#!/no/such/interpreter\n" })],
+    ["does not parse", makeHome(t, { updater: "not javascript (" })],
+    ["a directory at its path", directory],
     ["the time cannot be written", blocked],
   ]) {
     const r = await runHook(home, DENIED);
     assert.deepEqual({ status: r.status, stdout: r.stdout, stderr: r.stderr }, { status: 0, stdout: plain.stdout, stderr: "" }, name);
     assert.deepEqual(startedRuns(home), [], name);
   }
+});
+
+// ---- the old acp-update ----------------------------------------------------
+
+// Stands for the script existing installs have as ~/.acp/bin/acp-update: it
+// ignores its arguments and would run the installer.
+const LEGACY = '#!/bin/sh\necho "$*" >> "$HOME/.acp/legacy-ran"\n';
+
+function addLegacy(home) {
+  for (const name of ["acp-update", "acp-update.cmd"]) writeFileSync(join(home, ".acp", "bin", name), LEGACY, { mode: 0o755 });
+}
+
+function runNode(home, args, input = "") {
+  const r = spawnSync(process.execPath, args, {
+    env: { PATH: process.env.PATH, HOME: home, USERPROFILE: home, CLAUDE_CODE_ENTRYPOINT: "cli" }, input, encoding: "utf8", timeout: 20_000,
+  });
+  assert.equal(r.status, 0, r.stderr);
+  return r.stdout;
+}
+
+const legacyRan = (home) => existsSync(join(home, ".acp", "legacy-ran"));
+
+for (const [name, config, command] of [
+  ["update.json says auto: true", '{"auto":true}', null],
+  ["update.json is empty", "{}", null],
+  ["after --pin", null, ["--pin", "0.36.5"]],
+  ["after --auto on", null, ["--auto", "on"]],
+]) {
+  test(`the old acp-update is never started: ${name}`, async (t) => {
+    const home = makeHome(t, { config, updater: null });
+    addLegacy(home);
+    if (command) runNode(home, [UPDATER, ...command]);
+    assert.ok(existsSync(join(home, ".acp", "update.json")));
+
+    await runHook(home, DENIED);
+    assert.equal(markerOf(home), null, "nothing was due to start");
+
+    // The same settings do start the signed updater, and only that.
+    writeFileSync(join(home, ".acp", "acp-updater.mjs"), SLEEPER);
+    await runHook(home, DENIED);
+    assert.deepEqual((await waitForRuns(home, 1)).map((r) => r.args), ["--auto-run"]);
+    assert.equal(legacyRan(home), false);
+  });
+}
+
+test("the old script is not run through the new name either", async (t) => {
+  const linked = makeHome(t, { updater: null });
+  addLegacy(linked);
+  symlinkSync(join(linked, ".acp", "bin", "acp-update"), join(linked, ".acp", "acp-updater.mjs"));
+  await runHook(linked, DENIED);
+  assert.equal(markerOf(linked), null, "a link is not started");
+
+  const copied = makeHome(t, { updater: LEGACY });
+  await runHook(copied, DENIED);
+  assert.notEqual(markerOf(copied), null);
+  await new Promise((r) => setTimeout(r, 500));
+  assert.equal(legacyRan(linked) || legacyRan(copied), false, "node does not run a shell script");
+});
+
+test("the real updater, started by the hook behind the loader, runs and applies its own settings", async (t) => {
+  const home = makeHome(t, { updater: null });
+  const acp = join(home, ".acp");
+  addLegacy(home);
+  for (const f of ["govern.mjs", "decide.mjs", "govern-loader.mjs", "acp-updater.mjs"]) copyFileSync(join(ROOT, "bin", f), join(acp, f));
+  copyFileSync(join(ROOT, "lib", "acp-net.mjs"), join(acp, "acp-net.mjs"));
+  runNode(home, [join(acp, "acp-updater.mjs"), "--pin", "0.36.5"]);
+
+  const out = runNode(home, [join(acp, "govern-loader.mjs")], JSON.stringify(DENIED));
+  assert.equal(JSON.parse(out).hookSpecificOutput.permissionDecision, "deny");
+  const lines = () => readFileSync(join(acp, "update.log"), "utf8").trimEnd().split("\n");
+  for (let i = 0; i < 200 && lines().length < 2; i++) await new Promise((r) => setTimeout(r, 50));
+  // It trusts no key yet, so it stops there without a request.
+  assert.match(lines()[1], TRUSTED_KEYS.length ? / result=pinned/ : / result=not_set_up/);
+  assert.equal(lines().length, 2);
+  assert.equal(legacyRan(home), false);
+});
+
+test("update.json is read only when it is a regular file of sensible size", { skip: process.platform === "win32" }, async (t) => {
+  const big = makeHome(t, { config: JSON.stringify({ auto: true, pad: "x".repeat(64 * 1024) }) });
+  const directory = makeHome(t, { config: null });
+  mkdirSync(join(directory, ".acp", "update.json"));
+  const pipe = makeHome(t, { config: null });
+  assert.equal(spawnSync("mkfifo", [join(pipe, ".acp", "update.json")]).status, 0);
+  for (const [name, home] of [["too large", big], ["a directory", directory], ["a named pipe", pipe]]) {
+    const r = await runHook(home, DENIED);
+    assert.deepEqual({ status: r.status, stderr: r.stderr }, { status: 0, stderr: "" }, `${name}: the hook ends by itself`);
+    assert.equal(markerOf(home), null, name);
+  }
+  const linked = makeHome(t, { config: null });
+  writeFileSync(join(linked, "settings.json"), "{}");
+  symlinkSync(join(linked, "settings.json"), join(linked, ".acp", "update.json"));
+  await runHook(linked, DENIED);
+  assert.equal((await waitForRuns(linked, 1)).length, 1, "a link to a regular file is read, as the updater does");
+});
+
+test("a last start in the future does not stop the next one", async (t) => {
+  const future = Date.now() + 400 * 24 * HOUR;
+  const home = makeHome(t, { marker: future });
+  await runHook(home, DENIED);
+  assert.ok(Number(markerOf(home)) <= Date.now(), "the time is put right");
+  assert.equal((await waitForRuns(home, 1)).length, 1);
 });
 
 test("nothing in the call, the environment or the answer changes the command", async (t) => {
