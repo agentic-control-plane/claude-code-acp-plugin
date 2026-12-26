@@ -98,12 +98,39 @@ test("a directory with no work tree gives no answer", async () => {
   assert.equal(await read(join(ROOT, "missing")), undefined);
 });
 
-test("an inherited GIT_DIR does not redirect the check", async (t) => {
+test("an inherited GIT_DIR gives no answer", async (t) => {
   const repo = newRepo();
   const other = newDir();
   git(other, "init", "-q");
   setEnv(t, "GIT_DIR", join(other, ".git"));
+  assert.equal(await read(repo), undefined);
+});
+
+test("any inherited variable that names part of a repository gives no answer", async (t) => {
+  const repo = newRepo();
+  for (const name of ["GIT_DIR", "GIT_WORK_TREE", "GIT_INDEX_FILE", "GIT_COMMON_DIR", "GIT_OBJECT_DIRECTORY"]) {
+    await t.test(name, async (t) => {
+      // Set but empty counts as set.
+      setEnv(t, name, join(repo, "elsewhere"));
+      assert.equal(await read(repo), undefined);
+      process.env[name] = "";
+      assert.equal(await read(repo), undefined, "empty");
+    });
+    assert.deepEqual(await read(repo), CLEAN, `${name} unset again`);
+  }
+});
+
+test("a change in a submodule is unsaved work, even when config ignores it", async () => {
+  const repo = newRepo();
+  git(repo, "-c", "protocol.file.allow=always", "submodule", "add", "-q", newRepo(), "sub");
+  git(repo, "-c", "user.name=Test", "-c", "user.email=test@example.com", "commit", "-q", "-m", "add sub");
+  git(repo, "config", "diff.ignoreSubmodules", "all");
+  git(repo, "config", "submodule.sub.ignore", "all");
   assert.deepEqual(await read(repo), CLEAN);
+  writeFileSync(join(repo, "sub", "tracked.txt"), "one\ntwo\n");
+  // Plain git hides it, so the config above does something.
+  assert.equal(String(git(repo, "status", "--porcelain")), "");
+  assert.deepEqual(await read(repo), UNSAVED);
 });
 
 test("core.fsmonitor from the repository's config does not run", async () => {
@@ -208,7 +235,7 @@ test("git gets fixed arguments and the call's directory, nothing from the comman
   assert.deepEqual(readFileSync(log, "utf8").trimEnd().split("\n"), [
     cwd,
     "-c", "core.fsmonitor=false", "--no-optional-locks",
-    "status", "--porcelain", "--untracked-files=normal",
+    "status", "--porcelain", "--untracked-files=normal", "--ignore-submodules=none",
   ]);
   assert.equal(readFileSync(join(bin, "git.config"), "utf8"), "config\n--null\n--name-only\n--list\n");
   assert.equal(existsSync(pwned), false);
