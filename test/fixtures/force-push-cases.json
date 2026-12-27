@@ -27,7 +27,20 @@
     "sh -c 'git push --force-with-lease origin main'",
     "git add -A && git commit --amend --no-edit && git push --force-with-lease origin main",
     "git add src/app.ts && git commit --amend -m 'fix: retry' && git push --force-with-lease origin main",
-    "git push --no-force-with-lease --force origin main"
+    "git push --no-force-with-lease --force origin main",
+    "git push origin \"+main\"",
+    "git push origin '+main:main'",
+    "git push \"--force\" origin main",
+    "git push '--force-with-lease' origin main",
+    "git push \"-f\" origin main",
+    "git push origin main '--force'",
+    "git 'push' \"--force\" origin main",
+    "\"git\" push --force origin main",
+    "git push --\"force\" origin main",
+    "git push origin \"+\"main",
+    "cd repo && git push \"--force\"",
+    "git push \"--force-with-lease=main\" origin main",
+    "git -C \"my repo\" push '--force' origin main"
   ],
   "passed": [
     "git push",
@@ -48,7 +61,18 @@
     "git commit -m 'document git push --force-with-lease'",
     "echo \"git push --force-with-lease origin main\"",
     "echo 'git push --force origin main'",
-    "cat > notes.md <<'EOF'\ngit push --force-with-lease origin main\nEOF"
+    "cat > notes.md <<'EOF'\ngit push --force-with-lease origin main\nEOF",
+    "git commit -m \"git push --force\"",
+    "echo \"git push --force\"",
+    "echo 'git push \"--force\" origin main'",
+    "git commit -m '+main' && git push origin main",
+    "git push origin \"main\"",
+    "git push origin 'feature/x'",
+    "git tag -a v1 -m \"push --force later\"",
+    "git push origin main && echo \"--force was not used\"",
+    "gh pr create --title \"git push --force guide\"",
+    "git push \"--no-force\" origin main",
+    "git log --grep=\"push -f\""
   ],
   "continued": {
     "held": [
