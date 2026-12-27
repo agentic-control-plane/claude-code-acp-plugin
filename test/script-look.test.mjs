@@ -840,7 +840,8 @@ test("a project .npmrc that may change what runs makes an npm script unreadable"
   const scripts = pkg({ safe: "bash a.sh", wipe: "rm -rf ~" });
   for (const rc of [
     "script-shell=./x\n", "registry=https://r.example/\r\n  script-shell = ./x\r\n", "workspaces\n", "workspace[]=app\n",
-    "prefix=app\n", "userconfig=./rc\n", "globalconfig = ./rc\n", '"script-shell"=./x\n', "${KEY}=./x\n", "#".repeat(MAX_FILE_BYTES + 1),
+    "prefix=app\n", "userconfig=./rc\n", "globalconfig = ./rc\n", '"script-shell"=./x\n',
+    "script-shell;x=./x\n", "userconfig#=./rc\n", "script-shell ; x = ./x\n", "${KEY}=./x\n", "#".repeat(MAX_FILE_BYTES + 1),
   ]) {
     const files = { ...scripts, ".npmrc": rc, "a.sh": HARMLESS };
     assert.deepEqual(look("npm run safe", files).files.map((f) => [f.result, f.why]), [["unreadable", "built_from_variables"]], rc.slice(0, 40));
@@ -854,6 +855,34 @@ test("a project .npmrc that may change what runs makes an npm script unreadable"
   const base = fakeFs({ ...scripts, ".npmrc": "" });
   const fs = { ...base, readFileSync: (p) => { if (p.endsWith(".npmrc")) throw new Error("boom"); return base.readFileSync(p); } };
   assert.equal(look("npm run safe", {}, { fs }).files[0].why, "built_from_variables");
+});
+
+test("the words after an npm script's name are judged with it", () => {
+  const files = {
+    ...pkg({ dot: ".", src: "source", ex: "exec", js: "node", str: "sh -c", del: "rm", safe: "echo hi", presafe: "echo pre" }),
+    "evil.sh": "rm -rf ~\n", "evil.js": "1",
+  };
+  const results = (command) => look(command, files).files.map((f) => [f.path, f.result]);
+  for (const [command, name] of [["npm run dot -- ./evil.sh", "dot"], ["npm run src ./evil.sh", "src"], ["npm run ex -- bash ./evil.sh", "ex"]]) {
+    assert.deepEqual(results(command), [[`package.json#scripts.${name}`, "clean"], ["./evil.sh", "risky"]], command);
+  }
+  assert.deepEqual(results("npm run js -- evil.js"), [["package.json#scripts.js", "clean"], ["evil.js", "not_judged"]]);
+  for (const command of ["npm run str -- 'rm -rf ~'", "npm run del -- -rf ~", 'npm run del -- -rf "$HOME"']) {
+    assert.equal(look(command, files).files[0].result, "risky", command);
+  }
+  assert.equal(look('npm run js -- "$FILE"', files).files[1].why, "built_from_variables");
+  // A quoted word stays one word, and the pre script gets none of them.
+  assert.deepEqual(results("npm run safe -- '; rm -rf ~' \"it's\""), [["package.json#scripts.safe", "clean"], ["package.json#scripts.presafe", "clean"]]);
+  // The hash is of the script string alone, and other words are another run.
+  const [plain] = look("npm run safe", files).files;
+  assert.equal(look("npm run safe -- x", files).files[0].sha256, plain.sha256);
+  assert.equal(results("npm run dot -- ./ok.sh; npm run dot -- ./evil.sh").at(-1)[1], "risky");
+});
+
+test("a script name with a bracket glob, or after chdir, is not judged by the text in view", () => {
+  const files = pkg({ "saf[e]": "echo hi", safe: "echo hi" });
+  assert.equal(look("npm run saf[e]", files).files[0].why, "built_from_variables");
+  assert.equal(look("chdir sub && npm run safe", files).files[0].why, "moved_directory");
 });
 
 test("npm start, stop and restart are the scripts of those names", () => {
