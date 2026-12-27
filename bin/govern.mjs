@@ -2570,7 +2570,7 @@ async function handlePreToolUse() {
   // because an agent that sees a denial tends to end its task. The last
   // attempt must be over by RETRY_DONE_BY_MS, inside the harness's 5s limit.
   const RETRY_WAIT_MAX_MS = Number(process.env.ACP_RETRY_WAIT_MAX_MS || 1500);
-  const RETRY_DONE_BY_MS = 4200;
+  const RETRY_DONE_BY_MS = 3800;   // no later than two attempts without a wait: start-up time counts too
 
   // The wait the refusal states, in ms, or null when it states none.
   function statedWaitMs(data) {
