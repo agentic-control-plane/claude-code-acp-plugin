@@ -832,7 +832,7 @@ test("an npm setting made by a sourced file, an export or the environment is see
     assert.deepEqual([f.result, f.why], ["unreadable", "built_from_variables"], name);
   }
   // Those npm hands to everything it starts, and an empty one.
-  const usual = { npm_config_prefix: "/usr", npm_config_user_agent: "npm", npm_config_cache: "/c", npm_config_script_shell: "" };
+  const usual = { npm_config_prefix: "/usr", npm_config_userconfig: "/u/.npmrc", npm_config_globalconfig: "/g/npmrc",npm_config_user_agent: "npm", npm_config_cache: "/c", npm_config_script_shell: "" };
   assert.equal(look("npm run safe", files, { env: usual }).files[0].result, "clean");
 });
 
@@ -840,7 +840,7 @@ test("a project .npmrc that may change what runs makes an npm script unreadable"
   const scripts = pkg({ safe: "bash a.sh", wipe: "rm -rf ~" });
   for (const rc of [
     "script-shell=./x\n", "registry=https://r.example/\r\n  script-shell = ./x\r\n", "workspaces\n", "workspace[]=app\n",
-    "prefix=app\n", '"script-shell"=./x\n', "${KEY}=./x\n", "#".repeat(MAX_FILE_BYTES + 1),
+    "prefix=app\n", "userconfig=./rc\n", "globalconfig = ./rc\n", '"script-shell"=./x\n', "${KEY}=./x\n", "#".repeat(MAX_FILE_BYTES + 1),
   ]) {
     const files = { ...scripts, ".npmrc": rc, "a.sh": HARMLESS };
     assert.deepEqual(look("npm run safe", files).files.map((f) => [f.result, f.why]), [["unreadable", "built_from_variables"]], rc.slice(0, 40));
