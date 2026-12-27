@@ -693,9 +693,9 @@ const FORCE_FLAG_NEXT_LINE_RE = new RegExp(String.raw`\n${FORCE_FLAG}`, "y");
  *  The first `git` and the first `push` after it leave the most text for the
  *  flag, so one probe per run decides it and the scan stays linear. A flag
  *  that opens the next line counts too, as it always has. */
-function isForcePush(masked) {
+function forcePushIn(text) {
   let end = -1;
-  for (const run of masked.split(/[|;&\n]/)) {
+  for (const run of text.split(/[|;&\n]/)) {
     end += run.length + 1;   // index of the separator that closed this run
     const g = /\bgit\b/.exec(run);
     if (!g) continue;
@@ -705,9 +705,42 @@ function isForcePush(masked) {
     if (!p) continue;
     if (FORCE_FLAG_RE.test(run.slice(p.index + 4))) return true;
     FORCE_FLAG_NEXT_LINE_RE.lastIndex = end;
-    if (FORCE_FLAG_NEXT_LINE_RE.test(masked)) return true;
+    if (FORCE_FLAG_NEXT_LINE_RE.test(text)) return true;
   }
   return false;
+}
+
+/** Masked text with its quote characters deleted, the way the shell hands the
+ *  words to git: `"--force"` and `--"force"` become `--force`, `"+"main`
+ *  becomes `+main`. Quotes pair as in maskQuotedProse, so prose spans, empty
+ *  by now, stay empty. A `| ; &` inside a span is not a separator to the
+ *  shell and becomes `_`, so it cannot end the run. A quote that never closes
+ *  is dropped and the rest kept as written. One pass, linear. */
+function dropQuotes(masked) {
+  let out = "";
+  let from = 0;
+  for (let i = 0; i < masked.length; i++) {
+    const ch = masked[i];
+    if (ch !== "'" && ch !== '"') continue;
+    let j = i + 1;
+    while (j < masked.length && !(masked[j] === ch && masked[j - 1] !== "\\")) j++;
+    out += masked.slice(from, i);
+    from = i + 1;
+    if (j >= masked.length) break;
+    out += masked.slice(i + 1, j).replace(/[|;&\n]/g, "_");
+    from = j + 1;
+    i = j;
+  }
+  return out + masked.slice(from);
+}
+
+/** A force push in the masked text as written, or in the same text with the
+ *  quote characters deleted. The second reading is added to the first, so it
+ *  can only add an ask. */
+function isForcePush(masked) {
+  if (forcePushIn(masked)) return true;
+  const bare = dropQuotes(masked);
+  return bare !== masked && forcePushIn(bare);
 }
 
 const DOWNLOADER_RE = /\b(?:curl|wget)\b/;
