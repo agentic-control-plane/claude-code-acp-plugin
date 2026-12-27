@@ -599,7 +599,7 @@ const ACP_GOVERN = ACP_DEV_BASE ?? resolveAcpBase(
 // hook is also installed standalone (~/.acp/govern.mjs) with no plugin.json
 // beside it. Agreement with plugin.json / marketplace.json is enforced by
 // scripts/validate-manifest.mjs and test/plugin-version.test.mjs.
-const PLUGIN_VERSION = "0.36.11";
+const PLUGIN_VERSION = "0.36.12";
 
 // Self-check (`govern.mjs --self-check`): does THIS copy of the hook, with
 // the decide.mjs beside it, load and give the expected verdicts? Each fixed
@@ -2161,9 +2161,9 @@ function staleHookNoticeDetail(res, data, { forceBelowMin = false } = {}) {
 /* Scoped-token request (Phase 1 cross-arch broker)                    */
 /* ------------------------------------------------------------------ */
 
-async function requestScopedToken(provider) {
+async function requestScopedToken(provider, budgetMs) {
   const controller = new AbortController();
-  const timeout = setTimeout(() => controller.abort(), 4000);
+  const timeout = setTimeout(() => controller.abort(), budgetMs);
   try {
     const res = await acpFetch(`${ACP_GOVERN}/api/v1/scoped-tokens`, {
       method: "POST",
@@ -2174,7 +2174,7 @@ async function requestScopedToken(provider) {
         reason: `${ACP_CLIENT} ${input.tool_name ?? "unknown"} in session ${input.session_id ?? "unknown"}`,
       }),
       signal: controller.signal,
-    }, { budgetMs: 4000 });
+    }, { budgetMs });
     clearTimeout(timeout);
     if (res.status === 404) return { passThrough: true };
     if (res.status === 409) {
@@ -2207,6 +2207,7 @@ async function requestScopedToken(provider) {
 /* ------------------------------------------------------------------ */
 
 async function handlePreToolUse() {
+  const startedAt = Date.now();
   // A governed call is the first chance after a gap to upload what the
   // ledger holds. Detached; the gateway call below is not delayed by it.
   maybeSpawnFlush();
@@ -2555,6 +2556,59 @@ async function handlePreToolUse() {
     }
   }
 
+  // Reads one answer. `data` is the body of a 2xx (a body that is not JSON
+  // throws) or of a 4xx (null when it is not JSON); a 5xx body is not read.
+  async function readAnswer(res) {
+    let data = null;
+    if (res.ok) data = await res.json();
+    else if (res.status >= 400 && res.status < 500) data = await res.json().catch(() => null);
+    return { res, data };
+  }
+
+  // A `retry` refusal means no capacity this second, and it often says how
+  // long to wait. A short wait is spent here and the policy asked once more,
+  // because an agent that sees a denial tends to end its task. The last
+  // attempt must be over by RETRY_DONE_BY_MS, inside the harness's 5s limit.
+  const RETRY_WAIT_MAX_MS = Number(process.env.ACP_RETRY_WAIT_MAX_MS || 1500);
+  const RETRY_DONE_BY_MS = 3800;   // no later than two attempts without a wait: start-up time counts too
+
+  // The wait the refusal states, in ms, or null when it states none.
+  function statedWaitMs(data) {
+    if (Number.isFinite(data.retry_after_ms) && data.retry_after_ms >= 0) return data.retry_after_ms;
+    const m = typeof data.reason === "string" ? data.reason.match(/Retry after (\d+(?:\.\d+)?)s\b/i) : null;
+    return m ? Number(m[1]) * 1000 : null;
+  }
+
+  // The second answer, or null when the first one stands: it is not a short
+  // `retry` refusal, there is no time left, or the extra attempt brought no
+  // verdict (no answer, a 5xx, a 4xx without a decision). That last case must
+  // stay the refusal it was: treated as an outage it would let an interactive
+  // call through that is refused today.
+  async function answerAfterWait({ data }) {
+    if (data?.decision !== "deny" || data.kind !== "retry") return null;
+    const wait = statedWaitMs(data);
+    // Written so that a maximum that is not a number allows no wait.
+    if (wait === null || !(wait <= RETRY_WAIT_MAX_MS)) return null;
+    if (Date.now() - startedAt + wait + RETRY_ATTEMPT_MS > RETRY_DONE_BY_MS) return null;
+    await new Promise((resolve) => setTimeout(resolve, wait));
+    // askPolicy's timer stops at the response headers; this one also covers
+    // a body that never finishes.
+    let timer;
+    try {
+      const second = await Promise.race([
+        askPolicy(RETRY_ATTEMPT_MS).then(readAnswer),
+        new Promise((resolve) => { timer = setTimeout(resolve, RETRY_ATTEMPT_MS, null); }),
+      ]);
+      if (!second?.data || typeof second.data !== "object") return null;
+      const { decision } = second.data;
+      return second.res.ok || decision === "deny" || decision === "ask" ? second : null;
+    } catch {
+      return null;
+    } finally {
+      clearTimeout(timer);
+    }
+  }
+
   let policyAllowed = true;
   let tierNotice = null;
   // Recovery line (#1352 part 3): set the moment the gateway answers with a
@@ -2575,6 +2629,9 @@ async function handlePreToolUse() {
   // Validated modified_input from the gateway, applied by exitAllow and the
   // vendor-token path; null when absent, not declared, or malformed.
   let inputRewrite = null;
+  // How long the vendor-token request may take. Shorter after a waited-out
+  // refusal, which has already used part of the harness's 5s.
+  let tokenBudgetMs = 4000;
   let res;
   try {
     try {
@@ -2588,6 +2645,14 @@ async function handlePreToolUse() {
     }
     // Read here too: a refused call never reaches staleHookNotice below.
     latestFromHeaders = readVersionHeaders(res).latest;
+    let answer = await readAnswer(res);
+    const second = await answerAfterWait(answer);
+    if (second) {
+      answer = second;
+      res = second.res;
+      tokenBudgetMs = Math.max(300, RETRY_DONE_BY_MS - (Date.now() - startedAt));
+      latestFromHeaders = readVersionHeaders(res).latest;
+    }
     if (!res.ok) {
       // A 4xx carrying a decision body IS the verdict, not an outage: the
       // gateway answers rate-limit denies (429) and invalid-tool denies
@@ -2601,7 +2666,7 @@ async function handlePreToolUse() {
       // posture; any other 4xx, and every 5xx, keeps the outage posture.
       let code;
       if (res.status >= 400 && res.status < 500) {
-        const verdict = await res.json().catch(() => null);
+        const verdict = answer.data;
         code = typeof verdict?.code === "string" ? verdict.code : undefined;
         if (verdict && (verdict.decision === "deny" || verdict.decision === "ask")) {
           recoveryLine = checkOutageRecovery();
@@ -2619,7 +2684,7 @@ async function handlePreToolUse() {
       denyGatewayError(res.status, res.statusText, code);
       return;
     }
-    const data = await res.json();
+    const data = answer.data;
     staleNotice = staleHookNotice(res, data);
     recoveryLine = checkOutageRecovery();
     markFirstContact(ACP_DIR, `${ACP_CLIENT}/${PLUGIN_VERSION}`);
@@ -2701,7 +2766,7 @@ async function handlePreToolUse() {
     exitAllow();
   }
 
-  const tokenResult = await requestScopedToken(vendor.provider);
+  const tokenResult = await requestScopedToken(vendor.provider, tokenBudgetMs);
 
   // Feature flag off — pass through silently. Existing local-credential
   // workflow continues unchanged. This is the non-breaking opt-in path
