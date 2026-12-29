@@ -22,6 +22,7 @@
 // Outcome categories — keep the prefixes distinct so a user can tell
 // at-a-glance what happened:
 //   "[ACP] Denied by policy: ..."            (policy said no — all tiers)
+//   "[ACP] Held for your approval: ACP-..."  (waiting on a human — summary and link follow)
 //   "[ACP] ⚠ UNGOVERNED: gateway unreachable" (interactive lapse — proceeded, logged)
 //   "[ACP] Gateway unreachable ... stays blocked" (unattended tier fail-closed)
 //
@@ -598,7 +599,7 @@ const ACP_GOVERN = ACP_DEV_BASE ?? resolveAcpBase(
 // hook is also installed standalone (~/.acp/govern.mjs) with no plugin.json
 // beside it. Agreement with plugin.json / marketplace.json is enforced by
 // scripts/validate-manifest.mjs and test/plugin-version.test.mjs.
-const PLUGIN_VERSION = "0.36.7";
+const PLUGIN_VERSION = "0.36.14";
 
 // Self-check (`govern.mjs --self-check`): does THIS copy of the hook, with
 // the decide.mjs beside it, load and give the expected verdicts? Each fixed
@@ -1361,9 +1362,13 @@ function warnUncredentialed(input) {
     );
   } catch { /* the lapse log is best-effort — never block a call on it */ }
 
+  const updateLine = claimUpdateNotice();
   const marker = join(homedir(), ".acp", "nocred-session");
   try {
-    if (readFileSync(marker, "utf8").trim() === sessionId) return;
+    if (readFileSync(marker, "utf8").trim() === sessionId) {
+      if (updateLine) process.stdout.write(JSON.stringify({ systemMessage: updateLine }));
+      return;
+    }
   } catch { /* no marker yet — this is the session's first call */ }
   try {
     mkdirSync(join(homedir(), ".acp"), { recursive: true });
@@ -1373,7 +1378,8 @@ function warnUncredentialed(input) {
   process.stdout.write(JSON.stringify({
     systemMessage:
       "[ACP] ⚠ UNGOVERNED: no API key found at ~/.acp/credentials — tool calls are running WITHOUT policy checks, and ACP has no record of them. " +
-      "Get your key at https://cloud.agenticcontrolplane.com, then: echo 'YOUR_API_KEY' > ~/.acp/credentials — and restart this session.",
+      "Get your key at https://cloud.agenticcontrolplane.com, then: echo 'YOUR_API_KEY' > ~/.acp/credentials — and restart this session." +
+      (updateLine ? `\n${updateLine}` : ""),
   }));
 }
 
@@ -1401,7 +1407,7 @@ function blockUnenrolled(input) {
       systemMessage: reason,
     }));
   } else {
-    process.stdout.write(JSON.stringify({ systemMessage: reason }));
+    process.stdout.write(JSON.stringify({ systemMessage: [reason, claimUpdateNotice()].filter(Boolean).join("\n") }));
   }
 }
 
@@ -1638,6 +1644,130 @@ if (process.argv.includes("--flush")) {
   process.exit(0);
 }
 
+// Background updater: when to start it, what to start, and the line about
+// what it did. The block between the markers is the one in
+// lib/staleNotice.mjs with `export ` removed; test/update-trigger.test.mjs
+// checks the two are identical. Declared here, above the no-key and local
+// exits, because those runs start the updater and show its line too.
+// update-trigger:begin
+const UPDATE_CHECK_MS = 24 * 60 * 60 * 1000;
+const UPDATE_CHECK_NEWER_MS = 60 * 60 * 1000;
+
+/** How long to wait between two updater runs: 24 hours, or 1 hour when
+ *  `latest` (from the response headers) is newer than the running hook. */
+function updateCheckWaitMs(current, latest) {
+  return compareSemver(current, latest) < 0 ? UPDATE_CHECK_NEWER_MS : UPDATE_CHECK_MS;
+}
+
+/** The updater under `acpDir` (`file`), and the arguments and directory for
+ *  running it with the node that runs this hook. Never `bin/acp-update`: on
+ *  existing installs that name is a script that downloads and runs the
+ *  installer without checking a signature, and ignores its arguments. Only
+ *  an install of the signed updater puts a file at this path.
+ *  `cwd` is never the project, where a planted file could be picked up. */
+function updaterStart(acpDir, join) {
+  const file = join(acpDir, "acp-updater.mjs");
+  return { file, args: [file, "--auto-run"], cwd: acpDir };
+}
+
+/** The newest line of update.log that a person should hear about, or null.
+ *  `id` (time, versions, result) tells one event from the next. `restored` is
+ *  left out: the person ran `--rollback` and has read its answer. */
+function newestUpdateEvent(logText) {
+  const lines = String(logText ?? "").split("\n");
+  for (let i = lines.length - 1; i >= 0; i--) {
+    const m = /^\S+ from=(\S+) to=(\S+) result=(updated|rolled_back|revoked_restored|selfcheck_failed|loader_fallback)(?= |$)/.exec(lines[i]);
+    if (m) return { id: m[0], from: m[1], to: m[2], result: m[3] };
+  }
+  return null;
+}
+
+/** The one line for such an event. Only plain version numbers from the log
+ *  are printed; null when an event lacks the ones it needs. A
+ *  `loader_fallback` line must carry the version that did not load as `from`
+ *  and the one running instead as `to`. */
+function updateEventText({ from, to, result }) {
+  const known = [from, to].every((v) => /^\d{1,5}\.\d{1,5}\.\d{1,5}$/.test(v));
+  if (result === "loader_fallback") {
+    return known
+      ? `[ACP] ${from} did not load; running ${to} instead, nothing to do`
+      : "[ACP] the installed hook did not load; running the kept version instead, nothing to do";
+  }
+  if (!known) return null;
+  if (result === "updated") return `[ACP] updated ${from} to ${to}`;
+  if (result === "rolled_back") return `[ACP] an update to ${to} failed its check after the switch; back on ${from}, nothing to do`;
+  if (result === "revoked_restored") return `[ACP] ${from} was revoked; returned to ${to}, nothing to do`;
+  // `acp-updater.mjs --rollback` records a failed check too, with a lower version.
+  const what = compareSemver(to, from) < 0 ? "a return" : "an update";
+  return `[ACP] ${what} to ${to} failed its check; still on ${from}, nothing to do`;
+}
+// update-trigger:end
+
+const UPDATE_CHECK_MARKER = join(ACP_DIR, ".update-check");
+const UPDATE_NOTICE_MARKER = join(ACP_DIR, ".update-notice");
+const UPDATE_LOG_MAX_BYTES = 1024 * 1024;
+// The updater's own limit for update.json.
+const UPDATE_CONFIG_MAX_BYTES = 64 * 1024;
+
+// True when Claude Code owns this copy: it sets CLAUDE_PLUGIN_ROOT and runs
+// the hook from ~/.claude/plugins/, and updates that copy itself.
+const FROM_PLUGIN_DIR = Boolean(
+  (typeof process.env.CLAUDE_PLUGIN_ROOT === "string" && process.env.CLAUDE_PLUGIN_ROOT.trim())
+  || /[\\/]\.claude[\\/]plugins[\\/]/.test(fileURLToPath(import.meta.url)),
+);
+
+// The version header of this run's response, when there was one.
+let latestFromHeaders = null;
+
+/** Start `acp-updater.mjs --auto-run` when it is due. Runs as the hook exits, so
+ *  the verdict is already written and the version header already read.
+ *  Detached, no stdio, never waited for; any failure is silent and the next
+ *  try is after the usual wait. */
+function startUpdaterIfDue() {
+  try {
+    if (FROM_PLUGIN_DIR || process.env.CI) return;
+    const configPath = join(ACP_DIR, "update.json");
+    // Checked before the read: a named pipe here would hang the hook. A link to
+    // a regular file is fine, as it is for the updater, which applies the rest
+    // of the settings (`pin`, the machine-wide file).
+    const st = statSync(configPath);
+    if (!st.isFile() || st.size > UPDATE_CONFIG_MAX_BYTES) return;
+    const config = JSON.parse(readFileSync(configPath, "utf8"));
+    if (typeof config !== "object" || config === null || Array.isArray(config) || config.auto === false) return;
+    const start = updaterStart(ACP_DIR, join);
+    // Not a link: one could lead to the old bin/acp-update.
+    if (!lstatSync(start.file).isFile()) return;
+    if (!shouldNoticeNow({ markerPath: UPDATE_CHECK_MARKER, ttlMs: updateCheckWaitMs(PLUGIN_VERSION, latestFromHeaders) })) return;
+    const child = spawn(process.execPath, start.args, {
+      cwd: start.cwd, detached: true, stdio: "ignore", windowsHide: true,
+    });
+    child.on("error", () => { /* did not start */ });
+    child.unref();
+  } catch { /* an update check must never touch the call path */ }
+}
+
+/** The line about the updater's newest event, once per event, on a fresh
+ *  session start only (not /clear, resume or compaction). The marker is
+ *  written before the line is returned; any failure is silence. */
+function claimUpdateNotice() {
+  try {
+    if (EARLY_HOOK_EVENT !== "SessionStart" || (input.source && input.source !== "startup")) return null;
+    const log = join(ACP_DIR, "update.log");
+    const st = lstatSync(log);
+    if (!st.isFile() || st.size > UPDATE_LOG_MAX_BYTES) return null;
+    const event = newestUpdateEvent(readFileSync(log, "utf8"));
+    const text = event && updateEventText(event);
+    if (!text) return null;
+    let shown = "";
+    try { shown = readFileSync(UPDATE_NOTICE_MARKER, "utf8").trim(); } catch { /* none shown yet */ }
+    if (shown === event.id) return null;
+    writeFileSync(UPDATE_NOTICE_MARKER, event.id);
+    return text;
+  } catch {
+    return null;
+  }
+}
+
 // Read stdin via async iteration, not readFileSync("/dev/stdin"): on Linux a
 // non-blocking pipe makes the sync read throw EAGAIN, which would silently
 // skip governance for every call. (Caught by CI on ubuntu in acp-install.)
@@ -1653,6 +1783,7 @@ try {
   process.exit(0);
 }
 if (!normalizeCopilotInput(input)) process.exit(0);
+process.on("exit", () => startUpdaterIfDue());
 
 // UserPromptExpansion (the /acp-* terminal commands) owns its own
 // no-credential message — "/acp-connect first", not the tool-call floors
@@ -1695,6 +1826,12 @@ async function runLocal(input) {
     audit({ ts: new Date().toISOString(), event: "post", client: ACP_CLIENT, tool: input.tool_name });
     return;
   }
+  // Null except on a fresh session start; joins whatever that run prints, so
+  // stdout stays one JSON object.
+  const updateLine = claimUpdateNotice();
+  const emit = (obj) => process.stdout.write(JSON.stringify(
+    updateLine ? { ...obj, systemMessage: [obj.systemMessage, updateLine].filter(Boolean).join("\n") } : obj,
+  ));
   let policy = { default: "allow", rules: {} };
   try {
     policy = JSON.parse(readFileSync(join(ACP_DIR, "policy.json"), "utf8"));
@@ -1707,9 +1844,9 @@ async function runLocal(input) {
   if (!ENGINE) {
     audit({ ts: new Date().toISOString(), event: "pre", client: ACP_CLIENT, tool: input.tool_name,
             decision: "allow", source: "fail-open", reason: "local engine unavailable (~/.acp/decide.mjs)" });
-    process.stdout.write(JSON.stringify({
+    emit({
       systemMessage: "[ACP·local] ⚠ decision engine unavailable (~/.acp/decide.mjs) — this call ran UNGOVERNED and was allowed. Re-run the installer to restore it.",
-    }));
+    });
     return;
   }
   const { decide } = ENGINE;
@@ -1726,24 +1863,26 @@ async function runLocal(input) {
                                                   effectiveLines: d.contextGuard.effectiveLines, estTokens: d.contextGuard.estTokens,
                                                   maxLines: d.contextGuard.maxLines } } : {}) });
   if (d.decision === "deny") {
-    process.stdout.write(JSON.stringify({
+    emit({
       hookSpecificOutput: { hookEventName: "PreToolUse", permissionDecision: "deny", permissionDecisionReason: `[ACP] ${d.reason}` },
       systemMessage: `[ACP·local] Blocked: ${d.reason}`,
-    }));
+    });
   } else if (d.decision === "ask") {
     // Same harness quirk as the cloud path: Codex's parser only acts on
     // "deny", so ask → deny with the fix in the message (edit the local
     // policy, re-run). No dashboard link — there is no dashboard in local.
     if (CANT_ASK) {
-      process.stdout.write(JSON.stringify({
+      emit({
         hookSpecificOutput: { hookEventName: "PreToolUse", permissionDecision: "deny", permissionDecisionReason: `[ACP] ${d.reason}` },
         systemMessage: `[ACP·local] Requires review (${d.reason}) — ${CANT_ASK_NAME} can't ask mid-run, so the call is blocked. To allow it, set the rule in ~/.acp/policy.json and re-run.`,
-      }));
+      });
     } else {
-      process.stdout.write(JSON.stringify({
+      emit({
         hookSpecificOutput: { hookEventName: "PreToolUse", permissionDecision: "ask", permissionDecisionReason: `[ACP] ${d.reason}` },
-      }));
+      });
     }
+  } else if (updateLine) {
+    emit({});
   }
   // allow → no output (silent allow, still logged to audit.jsonl)
 }
@@ -1871,9 +2010,10 @@ function firstNoticeOfClassThisSession(text) {
  * minGoodVersion in the attest body); this hook compares them with its own
  * version and says so — once per 24h across all events, on stderr and on
  * the event's existing notice channel; below the minimum supported version
- * the human also sees it at every fresh SessionStart. Advisory only: it never downloads,
+ * the human also sees it at every fresh SessionStart. Advisory only: the notice never downloads,
  * never executes, never blocks, adds no await before the verdict, and
- * touches nothing but ~/.acp/.stale-notice. Canonical copy of the logic
+ * touches nothing but ~/.acp/.stale-notice (starting the background updater
+ * is separate: startUpdaterIfDue above). Canonical copy of the logic
  * lives in lib/staleNotice.mjs for the test suite — keep both in sync. */
 const STALE_NOTICE_MARKER = join(ACP_DIR, ".stale-notice");
 const STALE_NOTICE_TTL_MS = 24 * 60 * 60 * 1000;
@@ -1932,7 +2072,10 @@ function shouldNoticeNow({ markerPath, now = Date.now(), ttlMs = STALE_NOTICE_TT
     try {
       last = Number(readFileSync(markerPath, "utf8").trim()) || 0;
     } catch { /* no marker yet */ }
-    if (last && now - last < ttlMs) return false;
+    // A time in the future (the clock was set back since) counts as no time at
+    // all, or nothing would be due until then. The minute is for another
+    // process that wrote its time just after this one took `now`.
+    if (last && last - now < 60_000 && now - last < ttlMs) return false;
     mkdirSync(ACP_DIR, { recursive: true });
     writeFileSync(markerPath, String(now));
     return true;
@@ -1978,10 +2121,7 @@ function localMarketplaceVersion() {
 // ~/.claude/plugins/) is only upgraded by `claude plugin update`; the
 // installer's `plugin install` is a no-op on an installed plugin
 // (acp-install#64). A standalone ~/.acp/govern.mjs is refreshed by acp-update.
-const UPDATE_CMD = (
-  (typeof process.env.CLAUDE_PLUGIN_ROOT === "string" && process.env.CLAUDE_PLUGIN_ROOT.trim())
-  || /[\\/]\.claude[\\/]plugins[\\/]/.test(fileURLToPath(import.meta.url))
-) ? "claude plugin update agentic-control-plane@acp — then restart Claude Code" : "acp-update";
+const UPDATE_CMD = FROM_PLUGIN_DIR ? "claude plugin update agentic-control-plane@acp — then restart Claude Code" : "acp-update";
 
 /** Headers (any hook response) and/or the attest body fields → the notice
  *  line, already written to stderr, or null. Sync, never throws. The
@@ -2000,6 +2140,7 @@ function staleHookNotice(res, data) {
 function staleHookNoticeDetail(res, data, { forceBelowMin = false } = {}) {
   try {
     const fromHeaders = readVersionHeaders(res);
+    latestFromHeaders = fromHeaders.latest;
     const gatewayLatest = fromHeaders.latest
       ?? (typeof data?.latestVersion === "string" && data.latestVersion.trim() ? data.latestVersion.trim() : null);
     const latest = newerOf(gatewayLatest, localMarketplaceVersion());
@@ -2021,9 +2162,9 @@ function staleHookNoticeDetail(res, data, { forceBelowMin = false } = {}) {
 /* Scoped-token request (Phase 1 cross-arch broker)                    */
 /* ------------------------------------------------------------------ */
 
-async function requestScopedToken(provider) {
+async function requestScopedToken(provider, budgetMs) {
   const controller = new AbortController();
-  const timeout = setTimeout(() => controller.abort(), 4000);
+  const timeout = setTimeout(() => controller.abort(), budgetMs);
   try {
     const res = await acpFetch(`${ACP_GOVERN}/api/v1/scoped-tokens`, {
       method: "POST",
@@ -2034,7 +2175,7 @@ async function requestScopedToken(provider) {
         reason: `${ACP_CLIENT} ${input.tool_name ?? "unknown"} in session ${input.session_id ?? "unknown"}`,
       }),
       signal: controller.signal,
-    }, { budgetMs: 4000 });
+    }, { budgetMs });
     clearTimeout(timeout);
     if (res.status === 404) return { passThrough: true };
     if (res.status === 409) {
@@ -2067,6 +2208,7 @@ async function requestScopedToken(provider) {
 /* ------------------------------------------------------------------ */
 
 async function handlePreToolUse() {
+  const startedAt = Date.now();
   // A governed call is the first chance after a gap to upload what the
   // ledger holds. Detached; the gateway call below is not delayed by it.
   maybeSpawnFlush();
@@ -2173,7 +2315,9 @@ async function handlePreToolUse() {
         permissionDecision: "deny",
         permissionDecisionReason: `[ACP] Denied by policy: ${reason}\n\n${steer}`,
       },
-      systemMessage: [recoveryLine, `[ACP] Denied by policy: ${reason}`].filter(Boolean).join("\n"),
+      // The reason is written for the agent; a person with a hold to decide
+      // gets one line instead: the code, what is held, and where to decide.
+      systemMessage: [recoveryLine, heldLine(held) ?? `[ACP] Denied by policy: ${reason}`].filter(Boolean).join("\n"),
     }));
     process.exit(0);
   }
@@ -2413,6 +2557,59 @@ async function handlePreToolUse() {
     }
   }
 
+  // Reads one answer. `data` is the body of a 2xx (a body that is not JSON
+  // throws) or of a 4xx (null when it is not JSON); a 5xx body is not read.
+  async function readAnswer(res) {
+    let data = null;
+    if (res.ok) data = await res.json();
+    else if (res.status >= 400 && res.status < 500) data = await res.json().catch(() => null);
+    return { res, data };
+  }
+
+  // A `retry` refusal means no capacity this second, and it often says how
+  // long to wait. A short wait is spent here and the policy asked once more,
+  // because an agent that sees a denial tends to end its task. The last
+  // attempt must be over by RETRY_DONE_BY_MS, inside the harness's 5s limit.
+  const RETRY_WAIT_MAX_MS = Number(process.env.ACP_RETRY_WAIT_MAX_MS || 1500);
+  const RETRY_DONE_BY_MS = 3800;   // no later than two attempts without a wait: start-up time counts too
+
+  // The wait the refusal states, in ms, or null when it states none.
+  function statedWaitMs(data) {
+    if (Number.isFinite(data.retry_after_ms) && data.retry_after_ms >= 0) return data.retry_after_ms;
+    const m = typeof data.reason === "string" ? data.reason.match(/Retry after (\d+(?:\.\d+)?)s\b/i) : null;
+    return m ? Number(m[1]) * 1000 : null;
+  }
+
+  // The second answer, or null when the first one stands: it is not a short
+  // `retry` refusal, there is no time left, or the extra attempt brought no
+  // verdict (no answer, a 5xx, a 4xx without a decision). That last case must
+  // stay the refusal it was: treated as an outage it would let an interactive
+  // call through that is refused today.
+  async function answerAfterWait({ data }) {
+    if (data?.decision !== "deny" || data.kind !== "retry") return null;
+    const wait = statedWaitMs(data);
+    // Written so that a maximum that is not a number allows no wait.
+    if (wait === null || !(wait <= RETRY_WAIT_MAX_MS)) return null;
+    if (Date.now() - startedAt + wait + RETRY_ATTEMPT_MS > RETRY_DONE_BY_MS) return null;
+    await new Promise((resolve) => setTimeout(resolve, wait));
+    // askPolicy's timer stops at the response headers; this one also covers
+    // a body that never finishes.
+    let timer;
+    try {
+      const second = await Promise.race([
+        askPolicy(RETRY_ATTEMPT_MS).then(readAnswer),
+        new Promise((resolve) => { timer = setTimeout(resolve, RETRY_ATTEMPT_MS, null); }),
+      ]);
+      if (!second?.data || typeof second.data !== "object") return null;
+      const { decision } = second.data;
+      return second.res.ok || decision === "deny" || decision === "ask" ? second : null;
+    } catch {
+      return null;
+    } finally {
+      clearTimeout(timer);
+    }
+  }
+
   let policyAllowed = true;
   let tierNotice = null;
   // Recovery line (#1352 part 3): set the moment the gateway answers with a
@@ -2433,6 +2630,9 @@ async function handlePreToolUse() {
   // Validated modified_input from the gateway, applied by exitAllow and the
   // vendor-token path; null when absent, not declared, or malformed.
   let inputRewrite = null;
+  // How long the vendor-token request may take. Shorter after a waited-out
+  // refusal, which has already used part of the harness's 5s.
+  let tokenBudgetMs = 4000;
   let res;
   try {
     try {
@@ -2443,6 +2643,16 @@ async function handlePreToolUse() {
       // re-rolled by this retry. A second failure falls through to the
       // fail-posture handler below.
       res = await askPolicy(RETRY_ATTEMPT_MS);
+    }
+    // Read here too: a refused call never reaches staleHookNotice below.
+    latestFromHeaders = readVersionHeaders(res).latest;
+    let answer = await readAnswer(res);
+    const second = await answerAfterWait(answer);
+    if (second) {
+      answer = second;
+      res = second.res;
+      tokenBudgetMs = Math.max(300, RETRY_DONE_BY_MS - (Date.now() - startedAt));
+      latestFromHeaders = readVersionHeaders(res).latest;
     }
     if (!res.ok) {
       // A 4xx carrying a decision body IS the verdict, not an outage: the
@@ -2457,7 +2667,7 @@ async function handlePreToolUse() {
       // posture; any other 4xx, and every 5xx, keeps the outage posture.
       let code;
       if (res.status >= 400 && res.status < 500) {
-        const verdict = await res.json().catch(() => null);
+        const verdict = answer.data;
         code = typeof verdict?.code === "string" ? verdict.code : undefined;
         if (verdict && (verdict.decision === "deny" || verdict.decision === "ask")) {
           recoveryLine = checkOutageRecovery();
@@ -2475,7 +2685,7 @@ async function handlePreToolUse() {
       denyGatewayError(res.status, res.statusText, code);
       return;
     }
-    const data = await res.json();
+    const data = answer.data;
     staleNotice = staleHookNotice(res, data);
     recoveryLine = checkOutageRecovery();
     markFirstContact(ACP_DIR, `${ACP_CLIENT}/${PLUGIN_VERSION}`);
@@ -2557,7 +2767,7 @@ async function handlePreToolUse() {
     exitAllow();
   }
 
-  const tokenResult = await requestScopedToken(vendor.provider);
+  const tokenResult = await requestScopedToken(vendor.provider, tokenBudgetMs);
 
   // Feature flag off — pass through silently. Existing local-credential
   // workflow continues unchanged. This is the non-breaking opt-in path
@@ -3064,10 +3274,11 @@ async function handleSessionStart() {
   let upgradeOnce = null;
   let staleHuman = null;
   const finish = () => {
+    // What the updater did goes right after the ledger flush.
     // Human channel, in order: ledger flush, #1351 catch_up, the stale-hook
     // line, the human-worded upgrade line (at most once per 24h), then the daily offer. One JSON
     // object however many apply (#51).
-    const systemMessage = [flushNotice, catchUp, staleHuman, upgradeOnce, offer].filter(Boolean).join("\n");
+    const systemMessage = [flushNotice, claimUpdateNotice(), catchUp, staleHuman, upgradeOnce, offer].filter(Boolean).join("\n");
     if (context || systemMessage) {
       process.stdout.write(JSON.stringify({
         ...(context ? { hookSpecificOutput: { hookEventName: "SessionStart", additionalContext: context } } : {}),
@@ -3377,6 +3588,28 @@ function approvalMeta(verdict) {
       ? stripControl(verdict.approval_summary).slice(0, 90)
       : null,
   };
+}
+
+// The one line a person reads for a held call. Returns null when the summary,
+// an https link or a code is missing, so the caller keeps its full message.
+// stripControl leaves tab and newline alone, hence the \s passes here.
+// The summary quotes the agent's own call, so a URL inside it is defanged:
+// the approval link is the only full URL on the line. Zero-width characters
+// go first, so they cannot split a "://" or pass for a summary.
+function heldLine(meta) {
+  if (!meta) return null;
+  const summary = stripControl(meta.summary).replace(/[\u200b-\u200f\u2060\ufeff]/g, "")
+    .replace(/\s+/g, " ").trim().replaceAll("://", "[:]//");
+  const link = stripControl(meta.url).replace(/\s+/g, "");
+  if (!summary || !link.startsWith("https://")) return null;
+  let url;
+  try { url = new URL(link); } catch { return null; }
+  // "https://known-host@other-host/" reads as the first and opens the second.
+  if (url.username || url.password) return null;
+  // A code that is not a short plain token is replaced by the id-derived one.
+  const code = /^[0-9A-Za-z-]{1,12}$/.test(meta.code) ? meta.code : approvalMeta({ approval_id: meta.id }).code;
+  if (!code) return null;
+  return `[ACP] Held for your approval: ACP-${code} · ${summary} · ${url.href}`;
 }
 
 // Records (or refreshes) one pending approval for this session. Called from

@@ -121,6 +121,21 @@ test("shouldNoticeNow: stale marker → true and marker rewritten", () => {
   }
 });
 
+test("shouldNoticeNow: a marker in the future counts as absent, one just ahead of now as fresh", () => {
+  const dir = mkdtempSync(join(tmpdir(), "acp-stale-"));
+  try {
+    const markerPath = join(dir, ".stale-notice");
+    const now = 1_700_000_000_000;
+    writeFileSync(markerPath, String(now + 5));
+    assert.equal(shouldNoticeNow({ markerPath, now, fs: realFs }), false, "another process, a moment ago");
+    writeFileSync(markerPath, String(now + 3600_000));
+    assert.equal(shouldNoticeNow({ markerPath, now, fs: realFs }), true);
+    assert.equal(readFileSync(markerPath, "utf8"), String(now));
+  } finally {
+    rmSync(dir, { recursive: true, force: true });
+  }
+});
+
 test("shouldNoticeNow: garbage marker is treated as absent", () => {
   const dir = mkdtempSync(join(tmpdir(), "acp-stale-"));
   try {
