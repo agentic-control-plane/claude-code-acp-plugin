@@ -38,6 +38,15 @@
     "printf '%s\\n' \"rm -rf ~ is dangerous\"",
     "git commit -m 'fix: don'\\''t crash'",
     "echo $'it\\'s never rm -rf ~'",
-    "echo a#'; rm -rf ~; echo '"
+    "echo a#'; rm -rf ~; echo '",
+    "cat > README.md <<'EOF'\nDon't run this:\nrm -rf ~\nEOF",
+    "cat <<'EOF' > notes.txt\nIt's dangerous; rm -rf / deletes all\nEOF",
+    "git commit -F - <<'EOF'\nfix: the floor didn't hold\n\nrm -rf ~ passed before.\nEOF",
+    "git commit -m \"$(cat <<'EOF'\nfix: a 5\" pipe\n\nWe don't run; rm -rf ~\nEOF\n)\"",
+    "# don't; rm -rf ~ would be bad\nls",
+    "# Don't use (rm -rf ~) ever\nls",
+    "# we don't want | rm -rf / | here\nls",
+    "ls # the user's home; rm -rf ~ is what we avoid",
+    "echo ok # don't \"; rm -rf / ; \""
   ]
 }

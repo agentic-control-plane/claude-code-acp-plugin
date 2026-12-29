@@ -61,6 +61,28 @@ test("the second reading does not stay on after a floor returns", () => {
   assert.equal(maskQuotedProse("echo it\\'s a b'"), before);
 });
 
+for (const unit of ["#'\n", "$'\\"]) {
+  test(`200 KB of ${JSON.stringify(unit)} finishes well inside the hook's time limit`, () => {
+    const command = unit.repeat(Math.ceil(200_000 / unit.length));
+    const times = [0, 1, 2].map(() => {
+      const t = performance.now();
+      label(command);
+      return performance.now() - t;
+    });
+    assert.ok(Math.min(...times) < 2000, `${Math.round(Math.min(...times))} ms`);
+  });
+}
+
+test("if the second reading throws, the floor returns the first reading's result", () => {
+  // The first reading of this command reads `cwd` once; the next read is the second's.
+  let reads = 0;
+  const context = { get cwd() { if (reads++) throw new Error("second reading"); return "/w"; } };
+  assert.equal(destructiveFloor("Bash", { command: "echo 'a'" }, context), null);
+  assert.equal(reads, 2);
+  // And the second reading is off again afterwards.
+  assert.equal(maskQuotedProse("echo it\\'s a b'"), "echo it\\''");
+});
+
 test("a force push after 200 KB of escaped apostrophes is held, and fast", () => {
   const command = "echo it\\'s; ".repeat(Math.ceil(200_000 / 12)) + "git push --force";
   assert.ok(command.length >= 200_000);

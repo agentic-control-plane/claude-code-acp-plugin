@@ -28,7 +28,8 @@ function underBothReadings(cmd, scan) {
   const first = scan(cmd);
   if (first || !/['"]/.test(cmd)) return first;
   shellReading = true;
-  try { return scan(cmd); } finally { shellReading = false; }
+  // The second reading is an addition: if it throws, the first result stands.
+  try { return scan(cmd); } catch { return first; } finally { shellReading = false; }
 }
 
 // Characters after which a `#` starts a comment: blanks and shell operators.
@@ -168,7 +169,7 @@ function shellReadingTokens(s) {
 
 /** Split on the separator characters in `seps` that sit outside quotes under
  *  the shell reading, as { seg, op } where `op` closed the segment. Comment
- *  text is split like any other text. */
+ *  text is left out: the shell does not run it. */
 function shellReadingSplit(cmd, seps) {
   const s = String(cmd);
   const out = [];
@@ -183,8 +184,8 @@ function shellReadingSplit(cmd, seps) {
     }
   };
   for (const [start, end, kind] of quoteSpans(s)) {
-    if (kind === "#") continue;
     plain(start);
+    if (kind === "#") { i = end + 1; continue; }
     buf += s.slice(start, end + 1);
     i = end + 1;
   }
@@ -587,7 +588,9 @@ function hardlineScan(cmd) {
   // `bash -c "…"` / `eval …` so hand-off to another shell can't launder it.
   // The joined reading is added to the raw one, so it can only add a deny.
   const joined = joinContinuations(stripDataHeredocs(cmd));
-  for (const text of joined === cmd ? [cmd] : [cmd, joined]) {
+  // The shell reading skips the raw text: an apostrophe in a data heredoc body
+  // never closes there, and the body's lines would be read as commands.
+  for (const text of shellReading ? [joined] : joined === cmd ? [cmd] : [cmd, joined]) {
     const tokenFloor = tokenFloorScan(text);
     if (tokenFloor) return tokenFloor;
     const c = text.replace(/\s+/g, " ").trim();
