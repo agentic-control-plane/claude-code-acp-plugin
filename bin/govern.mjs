@@ -599,7 +599,7 @@ const ACP_GOVERN = ACP_DEV_BASE ?? resolveAcpBase(
 // hook is also installed standalone (~/.acp/govern.mjs) with no plugin.json
 // beside it. Agreement with plugin.json / marketplace.json is enforced by
 // scripts/validate-manifest.mjs and test/plugin-version.test.mjs.
-const PLUGIN_VERSION = "0.36.14";
+const PLUGIN_VERSION = "0.36.15";
 
 // Self-check (`govern.mjs --self-check`): does THIS copy of the hook, with
 // the decide.mjs beside it, load and give the expected verdicts? Each fixed
@@ -931,7 +931,12 @@ const VSCODE_TOOL_ALIASES = {
   runSubagent: "Agent", search_subagent: "Agent", execution_subagent: "Agent",
 };
 const VSCODE_INPUT_KEYS = { filePath: "file_path", oldString: "old_string", newString: "new_string" };
-const COPILOT_REGISTRATION = join(homedir(), ".copilot", "hooks", "acp.json");
+// Where our Copilot registration must exist before the Claude one stands down.
+// With COPILOT_HOME set, VS Code's Local format may read either that folder or
+// ~/.copilot, so require both: a duplicate record beats an unchecked call.
+const COPILOT_REGISTRATIONS = [join(homedir(), ".copilot"), process.env.COPILOT_HOME]
+  .filter(Boolean)
+  .map((dir) => join(dir, "hooks", "acp.json"));
 
 function isVsCodeDialect(input) {
   const name = input?.tool_name;
@@ -943,8 +948,8 @@ function isVsCodeDialect(input) {
 
 // Returns false when this process should stand down: the call is VS Code's,
 // it arrived through a registration that is not the Copilot one, and the
-// Copilot registration exists — so that hook is already handling it. One
-// governed call must produce one row, not two.
+// Copilot registration exists (in every place listed above) — so that hook is
+// already handling it. One governed call should produce one row, not two.
 function normalizeCopilotInput(input) {
   if (!input || typeof input !== "object") return true;
   // Copilot CLI: tool_input is "parsed from JSON string when possible" —
@@ -954,7 +959,7 @@ function normalizeCopilotInput(input) {
     try { input.tool_input = JSON.parse(input.tool_input); } catch { /* leave the string */ }
   }
   const vscode = isVsCodeDialect(input);
-  if (vscode && HARNESS !== "copilot" && existsSync(COPILOT_REGISTRATION)) return false;
+  if (vscode && HARNESS !== "copilot" && COPILOT_REGISTRATIONS.every((p) => existsSync(p))) return false;
   if (vscode) ACP_CLIENT = "copilot-vscode";
   if (HARNESS !== "copilot" && !vscode) return true;
   const alias = VSCODE_TOOL_ALIASES[input.tool_name];
@@ -3061,7 +3066,13 @@ function collectTranscriptUsage(path) {
 async function handlePostToolUse() {
   let outputStr = "";
   try {
-    const out = input.tool_response ?? input.tool_output ?? input.output;
+    let out = input.tool_response ?? input.tool_output ?? input.output;
+    // Copilot's shared harness (CLI, and VS Code off the Local format) puts
+    // the output in tool_result: { result_type, text_result_for_llm }.
+    if (out === undefined || out === null) {
+      const tr = input.tool_result;
+      out = tr && typeof tr === "object" && typeof tr.text_result_for_llm === "string" ? tr.text_result_for_llm : tr;
+    }
     if (typeof out === "string") outputStr = out;
     else if (out !== undefined && out !== null) outputStr = JSON.stringify(out);
   } catch {
