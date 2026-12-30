@@ -545,19 +545,74 @@ function joinContinuations(text) {
   return out;
 }
 
-/** Token floors, per segment, recursing one level into shell -c / eval. */
-function tokenFloorScan(cmd, depth = 0) {
+// `find … -exec CMD … \;` runs CMD: the words after the flag, up to `;` or to
+// a `+` that follows `{}`, are a command line of their own.
+const FIND_EXEC_FLAGS = new Set(["-exec", "-execdir", "-ok", "-okdir"]);
+const PLAIN_WORD_RE = /^[\w@%+=:,.\/~${}*?!-]+$/;
+
+/** The commands a `find` segment runs through -exec / -execdir / -ok, each as
+ *  one command line. The segment splitters cut at the `;` of `\;` and at the
+ *  parentheses of `\( … \)`, so the rest of a find expression arrives as a
+ *  segment that starts with a `-word`; that is read the same way. Words are
+ *  quoted again where they need it, so the line parses back to the same
+ *  words. */
+function findExecCommands(bin, args) {
+  if (bin !== "find" && !bin.startsWith("-")) return [];
+  const words = [bin, ...args];
+  const out = [];
+  for (let i = 0; i < words.length; i++) {
+    if (!FIND_EXEC_FLAGS.has(words[i])) continue;
+    const run = [];
+    for (i++; i < words.length; i++) {
+      const w = words[i];
+      if (w === ";" || w === "\\;" || w === "\\" || (w === "+" && words[i - 1] === "{}")) break;
+      run.push(PLAIN_WORD_RE.test(w) ? w : `'${w.replace(/'/g, `'"'"'`)}'`);
+    }
+    if (run.length) out.push(run.join(" "));
+  }
+  return out;
+}
+
+/** Every command line this command hands on to be run: the string of a
+ *  shell `-c` / `eval`, and what `find -exec` runs. */
+function innerCommands(bin, args) {
+  const inner = innerShellCommand(bin, args);
+  const execs = findExecCommands(bin, args);
+  return inner ? [inner, ...execs] : execs;
+}
+
+/** Collect into `out` the command lines handed on by one parsed command, and
+ *  by those in turn, as written and with continued lines joined. */
+function collectNested(bin, args, depth, out) {
+  if (depth > 2) return;
+  for (const inner of innerCommands(bin, args)) {
+    const j = joinContinuations(inner);
+    for (const t of j === inner ? [inner] : [inner, j]) {
+      out.push(t);
+      for (const seg of splitSegments(t)) {
+        const p = parseCommand(seg);
+        collectNested(p.bin, p.args, depth + 1, out);
+      }
+    }
+  }
+}
+
+/** Token floors, per segment, recursing into shell -c / eval / find -exec.
+ *  Every command line it descends into is added to `nested`. */
+function tokenFloorScan(cmd, depth = 0, nested = []) {
   if (depth > 3) return null;
   for (const seg of splitSegments(cmd)) {
     const { bin, args } = parseCommand(seg);
     const hit = rmForceFloor(bin, args);
     if (hit) return hit;
-    const inner = innerShellCommand(bin, args);
-    if (inner) {
+    for (const inner of innerCommands(bin, args)) {
       // Both readings, so the joined one can only add a deny.
       const j = joinContinuations(inner);
-      const h = tokenFloorScan(inner, depth + 1) || (j !== inner ? tokenFloorScan(j, depth + 1) : null);
-      if (h) return h;
+      for (const t of j === inner ? [inner] : [inner, j]) {
+        nested.push(t);
+        const h = tokenFloorScan(t, depth + 1, nested);
+        if (h) return h;
+      }
     }
   }
   return null;
@@ -567,9 +622,17 @@ const REGEX_RULES = [
   [/\bmkfs\.[a-z0-9]+\b|\bmkfs\s/i, "filesystem format (mkfs)"],
   [/\bdd\b[^|;&]*\bof=\/dev\/(sd|nvme|disk|hd)/i, "raw disk overwrite (dd of=/dev/…)"],
   [/:\s*\(\s*\)\s*\{\s*:\s*\|\s*:\s*&\s*\}\s*;\s*:/, "fork bomb"],
-  [/\bchmod\s+-R\s+0*777\s+\/(\s|$)/i, "recursive chmod 777 on /"],
+  // The `/` ends the word: at a blank, the end, or a shell operator, so what
+  // follows the command on the line does not decide the match.
+  [/\bchmod\s+-R\s+0*777\s+\/(?=[\s;|&()<>`]|$)/i, "recursive chmod 777 on /"],
   [/>\s*\/dev\/(sd|nvme|disk|hd)[a-z0-9]*/i, "redirect over a raw disk device"],
 ];
+
+function regexFloor(text) {
+  const c = text.replace(/\s+/g, " ").trim();
+  for (const [re, why] of REGEX_RULES) if (re.test(c)) return why;
+  return null;
+}
 
 /**
  * The safety floor: obvious, catastrophic commands denied regardless of policy.
@@ -590,11 +653,18 @@ function hardlineScan(cmd) {
   const joined = joinContinuations(stripDataHeredocs(cmd));
   // The shell reading skips the raw text: an apostrophe in a data heredoc body
   // never closes there, and the body's lines would be read as commands.
+  const nested = [];
   for (const text of shellReading ? [joined] : joined === cmd ? [cmd] : [cmd, joined]) {
-    const tokenFloor = tokenFloorScan(text);
+    const tokenFloor = tokenFloorScan(text, 0, nested);
     if (tokenFloor) return tokenFloor;
-    const c = text.replace(/\s+/g, " ").trim();
-    for (const [re, why] of REGEX_RULES) if (re.test(c)) return why;
+    const hit = regexFloor(text);
+    if (hit) return hit;
+  }
+  // The same rules on every command line handed to a shell or to find -exec,
+  // after the checks above so a label they gave stays the label.
+  for (const text of new Set(nested)) {
+    const hit = regexFloor(text);
+    if (hit) return hit;
   }
   return null;
 }
@@ -940,19 +1010,28 @@ function isForcePush(masked) {
 }
 
 const DOWNLOADER_RE = /\b(?:curl|wget)\b/;
-const SHELL_AFTER_PIPE_RE = /^(?:sudo\s+(?:-\S+\s+)*)?(?:\S*\/)?(?!ssh\b)[a-z]{0,3}sh\b/;
+// `sudo` and `env` in front of the shell, with their own words: flags, a
+// flag's value as a separate word (`-u root`, `-g wheel`), and for `env` the
+// `NAME=value` words. A value never starts with `-`, and an `env` value holds
+// no `=`, so each word is read one way and the match cannot backtrack far.
+const SUDO_AFTER_PIPE = String.raw`sudo\s+(?:(?:-[a-zA-Z]*[ughprtCDRTU]|--(?:user|group|host|prompt|role|type|chdir|chroot|other-user))\s+[^-\s]\S*\s+|-\S+\s+)*`;
+const ENV_AFTER_PIPE = String.raw`env\s+(?:-[a-zA-Z]*[uCPS]\s+[^-\s=][^\s=]*\s+|-\S+\s+|[A-Za-z_]\w*=\S*\s+)*`;
+const SHELL_AFTER_PIPE_RE = new RegExp(
+  String.raw`^(?:(?:\S*\/)?(?:${SUDO_AFTER_PIPE}|${ENV_AFTER_PIPE}))*(?:\S*\/)?(?!ssh\b)[a-z]{0,3}sh\b`,
+);
 const SHELL_AFTER_PIPE_WINDOW = 512;
 
-/** `curl|wget …` in the run that ends at a `|`, and a shell right after it.
- *  Each run is read once, then the text after its pipe: any whitespace, and
- *  a bounded window from the first word, so the scan stays linear on a long
- *  line. Accepted limit: a shell behind more than 512 characters of `sudo`
- *  flags or path is not seen. */
+/** `curl|wget …` in the run that ends at a `|` or `|&`, and a shell right
+ *  after it. Each run is read once, then the text after its pipe: any
+ *  whitespace, and a bounded window from the first word, so the scan stays
+ *  linear on a long line. Accepted limit: a shell behind more than 512
+ *  characters of `sudo` / `env` words or path is not seen. */
 function pipesToShell(masked) {
   let start = 0;
   for (const m of masked.matchAll(/[|;&\n]/g)) {
     if (m[0] === "|" && DOWNLOADER_RE.test(masked.slice(start, m.index))) {
       let word = m.index + 1;
+      if (masked[word] === "&") word++;   // `|&` pipes stderr too
       while (word < masked.length && /\s/.test(masked[word])) word++;
       if (SHELL_AFTER_PIPE_RE.test(masked.slice(word, word + SHELL_AFTER_PIPE_WINDOW))) return true;
     }
@@ -1008,19 +1087,29 @@ function destructiveScan(cmd, context) {
   // The command, plus every string it hands to another shell (`bash -c …`,
   // `eval …`), each scanned on its own, as written and with continued lines
   // joined, so the join can only add an ask.
+  // Then every command line those hand on in turn, and what `find -exec`
+  // runs: a command gets the same answer however it is wrapped.
   const texts = [cmd];
+  const nested = [];
   for (const seg of readings.flatMap(splitSegments)) {
     const { bin, args } = parseCommand(seg);
     const inner = innerShellCommand(bin, args);
     if (inner) texts.push(inner);
+    collectNested(bin, args, 0, nested);
   }
-  for (const t of new Set(texts.flatMap((x) => [x, joinContinuations(stripDataHeredocs(x))]))) {
+  for (const t of new Set([...texts, ...nested].flatMap((x) => [x, joinContinuations(stripDataHeredocs(x))]))) {
     const stripped = stripDataHeredocs(t);
     const masked = maskQuotedProse(stripped);
     if (isForcePush(masked)) return "force-pushes over shared git history";
     if (pipesToShell(masked) || SHELL_OF_DOWNLOAD_RE.test(t)) return "pipes a remote download into a shell";
     const rm = recursiveDeleteOutsideCwd(stripped, context && context.cwd);
     if (rm) return rm;
+  }
+  // The SQL check on the handed-on command lines, last, so a label the
+  // checks above gave stays the label.
+  for (const p of [...new Set(nested)].flatMap(sqlPayloads)) {
+    const k = sqlStatementKind(p);
+    if (k) return `destructive SQL (${k}): ${p.replace(/\s+/g, " ").slice(0, 120)}`;
   }
   return null;
 }
