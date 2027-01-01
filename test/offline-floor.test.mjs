@@ -211,6 +211,23 @@ function archived(home) {
   });
 }
 
+test('concurrent hooks migrating a mixed ledger retain every eligible write', async () => {
+  const home = freshHome();
+  try {
+    const local = { mode: 'local-policy', input_preview: 'private-fixture' };
+    const pending = { mode: 'unreachable', id: 'e'.repeat(32) };
+    writeFileSync(LEDGER(home), [local, pending].map(r => JSON.stringify(r)).join('\n') + '\n');
+    const ids = Array.from({length: 8}, (_, i) => `test-${i}`);
+    const results = await Promise.all(ids.map(session_id => hookAsync(home, pre('echo ok', {session_id}))));
+    for (const r of results) { assert.equal(r.status, 0, r.stderr); assert.doesNotMatch(r.stderr, /migration incomplete/); }
+    const queued = rows(home);
+    assert.deepEqual(queued[0], pending);
+    assert.deepEqual(queued.slice(1).map(row => row.session_id).sort(), ids);
+    assert.deepEqual(archived(home), [local]);
+    assert.equal(existsSync(join(home, '.acp', 'ledger.write-lock')), false);
+  } finally { rmSync(home, {recursive: true, force: true}); }
+});
+
 test('an interrupted migration retries the intact queue without dropping pending rows', () => {
   const home = freshHome();
   try {

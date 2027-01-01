@@ -54,6 +54,7 @@ import { join, isAbsolute } from "path";
 import { createHash } from "crypto";
 import { pathToFileURL, fileURLToPath } from "url";
 import { spawn } from "child_process";
+import { rmdirSync } from 'node:fs';
 import { stripVTControlCharacters } from "node:util";
 
 // Data-plane base. Vendor egress proxying (e.g. GH_HOST → /api/v3) must
@@ -1479,8 +1480,46 @@ async function loadEngine() {
 }
 const ENGINE = await loadEngine();
 
-/** Append one row for a call the gateway did not see. Bounded: past the
- *  size cap the oldest half is dropped. Never throws, never blocks. */
+// Serialize only filesystem mutations, never a network request. Publish an
+// already populated directory: rename cannot replace another nonempty lock.
+// Cleanup removes only the exact owner marker; never recursively delete a lock.
+function withQueueLock(action) {
+  const lock = join(ACP_DIR, 'ledger.write-lock');
+  const tmp = mkdtempSync(join(ACP_DIR, '.ledger-writer-'));
+  const owner = `${process.pid}-${tmp.slice(-6)}`;
+  const release = name => {
+    try { unlinkSync(join(lock, name)); } catch { return; }
+    try { rmdirSync(lock); } catch { /* a new writer owns it */ }
+  };
+  let acquired = false;
+  try {
+    writeFileSync(join(tmp, owner), '', {flag: 'wx'});
+    const wait = new Int32Array(new SharedArrayBuffer(4));
+    for (let retry = 0; retry < 100; retry++) {
+      try { renameSync(tmp, lock); acquired = true; break; }
+      catch (err) {
+        if (!['ENOTEMPTY','EEXIST','EACCES','EPERM'].includes(err.code)) throw err;
+        try {
+          if (!lstatSync(lock).isDirectory()) throw Error('unexpected lock type');
+          const [name] = readdirSync(lock);
+          const pid = /^(\d+)-[\w-]{6}$/.exec(name)?.[1];
+          if (pid) {
+            try { process.kill(Number(pid), 0); }
+            catch (e) { if (e.code === 'ESRCH') release(name); }
+          }
+        } catch { /* lock just released */ }
+        Atomics.wait(wait, 0, 0, 5);
+      }
+    }
+    if (!acquired) throw Error('ledger busy');
+    return action();
+  } finally {
+    if (acquired) release(owner);
+    else rmSync(tmp, {recursive:true, force:true});
+  }
+}
+
+/** Append one offline row. Bounded: past the size cap drop the oldest half. */
 function ledgerRecord(input, d) {
   if (!ledgerReady) return;
   try {
@@ -1498,13 +1537,15 @@ function ledgerRecord(input, d) {
       input_preview: preview,
     };
     mkdirSync(ACP_DIR, { recursive: true });
-    try {
-      if (statSync(LEDGER).size > LEDGER_MAX_BYTES) {
+    withQueueLock(() => {
+      const stat = lstatSync(LEDGER, {throwIfNoEntry: false});
+      if (stat && (!stat.isFile() || stat.nlink !== 1)) throw Error('unsafe ledger');
+      if (stat?.size > LEDGER_MAX_BYTES) {
         const lines = readFileSync(LEDGER, "utf8").split("\n").filter(Boolean);
         writeFileSync(LEDGER, `${lines.slice(Math.floor(lines.length / 2)).join("\n")}\n`);
       }
-    } catch { /* no ledger yet */ }
-    appendFileSync(LEDGER, `${JSON.stringify(row)}\n`);
+      appendFileSync(LEDGER, `${JSON.stringify(row)}\n`, {mode: 0o600});
+    });
   } catch { /* the ledger is best-effort — never block a call on it */ }
 }
 
@@ -1526,6 +1567,14 @@ function queuedRows(lines) {
 // until both writes finish; a process interruption can never orphan it.
 function isolateLocalHistory() {
   try {
+    if (!lstatSync(LEDGER, {throwIfNoEntry:false})) return true;
+    return withQueueLock(migrateQueue);
+  } catch {
+    process.stderr.write('[ACP] Local history migration incomplete: upload queue disabled. Check ~/.acp/ledger.jsonl before using an older hook.\n');
+    return false;
+  }
+}
+function migrateQueue() {
     const stat = lstatSync(LEDGER, { throwIfNoEntry: false });
     if (!stat) return true;
     if (!stat.isFile() || stat.nlink !== 1) throw Error('unsafe ledger');
@@ -1545,10 +1594,6 @@ function isolateLocalHistory() {
     if (stat.ino !== now.ino || stat.dev !== now.dev || !now.isFile() || now.nlink !== 1 || readFileSync(LEDGER, 'utf8') !== original) throw Error('ledger changed');
     renameSync(replacement, LEDGER);
     return true;
-  } catch {
-    process.stderr.write('[ACP] Local history migration incomplete: upload queue disabled. Check ~/.acp/ledger.jsonl before using an older hook.\n');
-    return false;
-  }
 }
 const ledgerReady = isolateLocalHistory();
 
@@ -1664,10 +1709,14 @@ async function flushLedger() {
     // Prune only acknowledged entries at their original positions. An older
     // local row may precede or separate them. If rotated, prefer a retry.
     try {
-      const now = readFileSync(LEDGER, "utf8").split("\n").filter(Boolean);
-      const accepted = new Set(rows.slice(0, sent).map(entry => entry.index));
-      const rest = now.filter((line, index) => !accepted.has(index) || lines[index] !== line);
-      writeFileSync(LEDGER, rest.length ? `${rest.join("\n")}\n` : "");
+      withQueueLock(() => {
+        const stat = lstatSync(LEDGER);
+        if (!stat.isFile() || stat.nlink !== 1) return;
+        const now = readFileSync(LEDGER, "utf8").split("\n").filter(Boolean);
+        const accepted = new Set(rows.slice(0, sent).map(entry => entry.index));
+        const rest = now.filter((line, index) => !accepted.has(index) || lines[index] !== line);
+        writeFileSync(LEDGER, rest.length ? `${rest.join("\n")}\n` : "");
+      });
     } catch { /* best-effort */ }
     try { unlinkSync(backoffPath); } catch { /* absent is fine */ }
   }
