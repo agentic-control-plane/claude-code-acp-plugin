@@ -1646,6 +1646,9 @@ function maybeSpawnFlush() {
   try { if (!(statSync(LEDGER).size > 0)) return; } catch { return; }
   const lock = join(ACP_DIR, "ledger.flush-lock");
   try { if (Date.now() - statSync(lock).mtimeMs < LEDGER_FLUSH_LOCK_MS) return; } catch { /* no lock */ }
+  // A legacy ledger may contain only private local history. Do not take
+  // the lock or start a child until there is an eligible upload.
+  if (!ledgerCount()) return;
   try { writeFileSync(lock, String(process.pid)); } catch { /* best-effort */ }
   try {
     const child = spawn(process.execPath, [fileURLToPath(import.meta.url), "--flush"], { detached: true, stdio: "ignore", env: process.env });

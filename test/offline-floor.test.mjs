@@ -270,6 +270,33 @@ test("--flush on a failing gateway keeps the ledger and writes a backoff; withou
   }
 });
 
+test('automatic flush ignores local-only history until eligible work arrives', async () => {
+  const home = freshHome();
+  const gw = await fakeGateway((req, res) => res.end(JSON.stringify({ ok: true, decision: 'allow', accepted: 1 })));
+  const env = { ACP_BEARER_TOKEN: 'test-key', ACP_TEST_DEV_BASE: '1', ACP_GOVERN_BASE: `http://${[127,0,0,1].join('.')}:${gw.port}` };
+  const start = { hook_event_name: 'SessionStart', session_id: 'test', cwd: '/work' };
+  const lock = join(home, '.acp', 'ledger.flush-lock');
+  const privateRow = { mode: 'local-policy', input_preview: 'private-fixture' };
+  const eligible = { mode: 'unreachable', id: 'a'.repeat(32) };
+  try {
+    writeFileSync(LEDGER(home), JSON.stringify(privateRow) + '\n');
+    const call = await hookAsync(home, pre('echo ok'), env);
+    assert.equal(call.status, 0, call.stderr);
+    const session = await hookAsync(home, start, env);
+    assert.equal(session.status, 0, session.stderr);
+    assert.doesNotMatch(session.stdout, /recorded while ACP could not see/);
+    assert.equal(existsSync(lock), false);
+    writeFileSync(LEDGER(home), [privateRow, eligible].map(r => JSON.stringify(r)).join('\n') + '\n');
+    const later = await hookAsync(home, { ...start, session_id: 'later' }, env);
+    assert.match(later.stdout, /1 tool call recorded while ACP could not see/);
+    assert.ok(existsSync(lock));
+    const end = Date.now() + 8000;
+    while (Date.now() < end && rows(home).length > 1) await new Promise(resolve => setTimeout(resolve, 50));
+    assert.deepEqual(gw.received.filter(r => r.url === '/govern/ledger/flush').map(r => r.body.rows), [[eligible]]);
+    assert.deepEqual(rows(home), [privateRow]);
+  } finally { gw.server.close(); rmSync(home, {recursive: true, force: true, maxRetries: 4}); }
+});
+
 test("SessionStart with a key and a non-empty ledger announces the upload and arms the flush", async () => {
   const home = freshHome();
   writeFileSync(LEDGER(home), `${JSON.stringify({ id: "d".repeat(32), ts: "2026-09-08T00:00:00.000Z", tool: "Bash", decision: "allow", mode: "no-key" })}\n`);
