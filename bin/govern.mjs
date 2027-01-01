@@ -1572,6 +1572,7 @@ function queuedRows(lines) {
 // An older hook sharing this HOME would flush the whole queue. Before any
 // new work, archive private rows first. The original queue stays in place
 // until both writes finish; a process interruption can never orphan it.
+let queueWarning = null;
 function isolateLocalHistory() {
   try {
     const stat = lstatSync(LEDGER, {throwIfNoEntry:false});
@@ -1581,11 +1582,18 @@ function isolateLocalHistory() {
     // Avoid serializing readers of an eligible-only queue. Re-read inside
     // the lock only when migration is necessary. Flush filters independently.
     const lines = readFileSync(LEDGER, 'utf8').split('\n').filter(Boolean);
-    if (queuedRows(lines).length === lines.length) return true;
+    if (queuedRows(lines).length === lines.length) {
+      // A detached sender cannot surface stderr. Check that pruning is
+      // possible in the foreground before announcing or starting an upload.
+      if (existsSync(join(ACP_DIR, 'ledger.write-lock'))) withQueueLock(() => {});
+      return true;
+    }
     return withQueueLock(migrateQueue);
   } catch (err) {
-    if (err.message === 'ledger busy') process.stderr.write('[ACP] Upload queue busy: check ~/.acp/ledger.write-lock.\n');
-    else process.stderr.write('[ACP] Local history migration incomplete: upload queue disabled. Check ~/.acp/ledger.jsonl before using an older hook.\n');
+    queueWarning = err.message === 'ledger busy'
+      ? '[ACP] Upload queue busy: check ~/.acp/ledger.write-lock. Do not remove a live writer lock.'
+      : '[ACP] Local history migration incomplete: upload queue disabled. Check ~/.acp/ledger.jsonl before using an older hook.';
+    process.stderr.write(queueWarning + '\n');
     return false;
   }
 }
@@ -1732,7 +1740,12 @@ async function flushLedger() {
         const rest = now.filter((line, index) => !accepted.has(index) || lines[index] !== line);
         writeFileSync(LEDGER, rest.length ? `${rest.join("\n")}\n` : "");
       });
-    } catch { /* best-effort */ }
+    } catch {
+      // The lock could become busy during the request. Retain the rows;
+      // a persistent lock will be reported on the next foreground call.
+      process.stderr.write('[ACP] Unable to prune uploaded records. Check ~/.acp/ledger.write-lock.\n');
+      return;
+    }
     try { unlinkSync(backoffPath); } catch { /* absent is fine */ }
   }
 }
@@ -3421,7 +3434,7 @@ async function handleSessionStart() {
     // Human channel, in order: ledger flush, #1351 catch_up, the stale-hook
     // line, the human-worded upgrade line (at most once per 24h), then the daily offer. One JSON
     // object however many apply (#51).
-    const systemMessage = [flushNotice, claimUpdateNotice(), catchUp, staleHuman, upgradeOnce, offer].filter(Boolean).join("\n");
+    const systemMessage = [queueWarning, flushNotice, claimUpdateNotice(), catchUp, staleHuman, upgradeOnce, offer].filter(Boolean).join("\n");
     if (context || systemMessage) {
       process.stdout.write(JSON.stringify({
         ...(context ? { hookSpecificOutput: { hookEventName: "SessionStart", additionalContext: context } } : {}),

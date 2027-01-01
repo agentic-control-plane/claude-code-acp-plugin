@@ -390,6 +390,36 @@ test("--flush on a failing gateway keeps the ledger and writes a backoff; withou
   }
 });
 
+test('prune contention keeps acknowledged rows, warns the user and retries after release', async () => {
+  const home = freshHome();
+  const lock = join(home, '.acp', 'ledger.write-lock');
+  const marker = join(lock, `${process.pid}-ABC123`);
+  const pending = {mode:'unreachable', id:'x'.repeat(32)};
+  writeFileSync(LEDGER(home), JSON.stringify(pending) + '\n');
+  let uploads = 0;
+  const gw = await fakeGateway((req, res) => {
+    if (req.url === '/govern/ledger/flush' && ++uploads === 1) {
+      mkdirSync(lock); writeFileSync(marker, '');
+    }
+    res.end(JSON.stringify({ok:true, accepted:1}));
+  });
+  const env = { ACP_BEARER_TOKEN: 'test-key', ACP_TEST_DEV_BASE: '1', ACP_GOVERN_BASE: `http://${[127,0,0,1].join('.')}:${gw.port}` };
+  try {
+    const first = await hookAsync(home, {}, env, ['--flush']);
+    assert.match(first.stderr, /Unable to prune/);
+    assert.deepEqual(rows(home), [pending]);
+    const session = await hookAsync(home, {hook_event_name:'SessionStart',session_id:'busy'}, env);
+    assert.match(JSON.parse(session.stdout).systemMessage, /queue busy/);
+    await hookAsync(home, {}, env, ['--flush']);
+    assert.equal(uploads, 1);
+    assert.ok(existsSync(marker));
+    rmSync(lock, {recursive:true});
+    await hookAsync(home, {}, env, ['--flush']);
+    assert.equal(uploads, 2);
+    assert.deepEqual(rows(home), []);
+  } finally { gw.server.close(); rmSync(home, {recursive:true,force:true}); }
+});
+
 test('automatic flush ignores local-only history until eligible work arrives', async () => {
   const home = freshHome();
   const gw = await fakeGateway((req, res) => res.end(JSON.stringify({ ok: true, decision: 'allow', accepted: 1 })));
