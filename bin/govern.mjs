@@ -1502,10 +1502,16 @@ function withQueueLock(action) {
         try {
           if (!lstatSync(lock).isDirectory()) throw Error('unexpected lock type');
           const [name] = readdirSync(lock);
+          if (!name) { rmdirSync(lock); continue; }
           const pid = /^(\d+)-[\w-]{6}$/.exec(name)?.[1];
           if (pid) {
-            try { process.kill(Number(pid), 0); }
-            catch (e) { if (e.code === 'ESRCH') release(name); }
+            // A crash followed by PID reuse must not disable the queue.
+            const age = Date.now() - lstatSync(join(lock, name)).mtimeMs;
+            if (age > 120_000) release(name);
+            else {
+              try { process.kill(Number(pid), 0); }
+              catch (e) { if (e.code === 'ESRCH') release(name); }
+            }
           }
         } catch { /* lock just released */ }
         Atomics.wait(wait, 0, 0, 5);
@@ -1567,10 +1573,18 @@ function queuedRows(lines) {
 // until both writes finish; a process interruption can never orphan it.
 function isolateLocalHistory() {
   try {
-    if (!lstatSync(LEDGER, {throwIfNoEntry:false})) return true;
+    const stat = lstatSync(LEDGER, {throwIfNoEntry:false});
+    if (!stat) return true;
+    if (!stat.isFile() || stat.nlink !== 1) throw Error('unsafe ledger');
+    if (!stat.size) return true;
+    // Avoid serializing readers of an eligible-only queue. Re-read inside
+    // the lock only when migration is necessary. Flush filters independently.
+    const lines = readFileSync(LEDGER, 'utf8').split('\n').filter(Boolean);
+    if (queuedRows(lines).length === lines.length) return true;
     return withQueueLock(migrateQueue);
-  } catch {
-    process.stderr.write('[ACP] Local history migration incomplete: upload queue disabled. Check ~/.acp/ledger.jsonl before using an older hook.\n');
+  } catch (err) {
+    if (err.message === 'ledger busy') process.stderr.write('[ACP] Upload queue busy: check ~/.acp/ledger.write-lock.\n');
+    else process.stderr.write('[ACP] Local history migration incomplete: upload queue disabled. Check ~/.acp/ledger.jsonl before using an older hook.\n');
     return false;
   }
 }
@@ -1918,8 +1932,17 @@ async function runLocal(input) {
   const audit = (obj) => {
     try {
       mkdirSync(ACP_DIR, { recursive: true, mode: 0o700 });
-      appendFileSync(join(ACP_DIR, "audit.jsonl"), JSON.stringify(obj) + "\n", { mode: 0o600 });
-    } catch { /* audit is best-effort — never block the call on it */ }
+      const path = join(ACP_DIR, 'audit.jsonl');
+      const safe = s => s.isFile() && s.nlink === 1;
+      const prev = lstatSync(path, {throwIfNoEntry: false});
+      if (prev && !safe(prev)) throw Error('unsafe audit file');
+      const fd = openSync(path, constants.O_WRONLY | constants.O_APPEND | constants.O_CREAT | (constants.O_NOFOLLOW ?? 0) | (constants.O_NONBLOCK ?? 0), 0o600);
+      try {
+        const opened = fstatSync(fd), now = lstatSync(path);
+        if (!safe(opened) || !safe(now) || opened.dev !== now.dev || opened.ino !== now.ino) throw Error('unsafe audit file');
+        writeSync(fd, JSON.stringify(obj) + '\n');
+      } finally { closeSync(fd); }
+    } catch { process.stderr.write('[ACP] Cannot safely write local audit.jsonl; this decision was not logged.\n'); }
   };
   const ev = typeof input.hook_event_name === "string" ? input.hook_event_name : "PreToolUse";
   if (ev === "PostToolUse") {

@@ -10,7 +10,7 @@ import { test, before, after } from "node:test";
 import assert from "node:assert/strict";
 import { spawn, spawnSync } from "node:child_process";
 import { createServer } from "node:http";
-import { mkdtempSync, mkdirSync, writeFileSync, readFileSync, readdirSync, rmSync, existsSync, statSync, linkSync, symlinkSync } from "node:fs";
+import { mkdtempSync, mkdirSync, writeFileSync, readFileSync, readdirSync, rmSync, existsSync, statSync, linkSync, symlinkSync, utimesSync } from "node:fs";
 import { tmpdir } from "node:os";
 import { join, dirname } from "node:path";
 import { fileURLToPath } from "node:url";
@@ -210,6 +210,46 @@ function archived(home) {
     return readFileSync(path, 'utf8').trim().split('\n').map(JSON.parse);
   });
 }
+
+for (const kind of ['dead', 'expired', 'empty']) test(`recover ${kind} queue lock`, () => {
+  const home = freshHome();
+  try {
+    const lock = join(home, '.acp', 'ledger.write-lock');
+    mkdirSync(lock);
+    if (kind !== 'empty') {
+      const marker = join(lock, `${kind === 'dead' ? 2147483646 : process.pid}-ABC123`);
+      writeFileSync(marker, '');
+      if (kind === 'expired') utimesSync(marker, 1, 1);
+    }
+    const r = hook(home, pre('echo ok'));
+    assert.equal(rows(home).length, 1, r.stderr);
+    assert.equal(existsSync(lock), false);
+  } finally { rmSync(home, {recursive:true,force:true}); }
+});
+
+for (const link of [linkSync, symlinkSync]) test(`local audit refuses ${link.name} alias to upload queue`, {skip: process.platform === 'win32' && link === symlinkSync}, () => {
+  const home = freshHome();
+  try {
+    const text = JSON.stringify({mode:'no-key',id:'a'}) + '\n';
+    writeFileSync(LEDGER(home), text);
+    link(LEDGER(home), join(home, '.acp', 'audit.jsonl'));
+    const result = hook(home, pre('echo ok'), {ACP_LOCAL:'1'});
+    assert.match(result.stderr, /Cannot safely write local audit/);
+    assert.equal(readFileSync(LEDGER(home),'utf8'),text);
+  } finally { rmSync(home, {recursive:true,force:true}); }
+});
+
+test('parallel hooks with a near-cap eligible ledger retain all writes', async () => {
+  const home = freshHome();
+  try {
+    const line = JSON.stringify({mode:'no-key', input_preview:'x'.repeat(500)}) + '\n';
+    const count = Math.floor(4.9 * 1024 * 1024 / line.length);
+    writeFileSync(LEDGER(home), line.repeat(count));
+    const calls = await Promise.all(Array.from({length:8}, (_,i) => hookAsync(home, pre('echo ok', {session_id:`parallel-${i}`}))));
+    for (const r of calls) { assert.equal(r.status,0,r.stderr); assert.doesNotMatch(r.stderr,/migration incomplete|queue busy/); }
+    assert.equal(rows(home).length,count + calls.length);
+  } finally { rmSync(home, {recursive:true,force:true}); }
+});
 
 test('concurrent hooks migrating a mixed ledger retain every eligible write', async () => {
   const home = freshHome();
