@@ -414,6 +414,15 @@ test('prune contention keeps acknowledged rows, warns the user and retries after
     assert.equal(uploads, 1);
     assert.ok(existsSync(marker));
     rmSync(lock, {recursive:true});
+    if (process.platform !== 'win32') {
+      symlinkSync(join(home, 'missing-lock-target'), lock);
+      const blocked = await hookAsync(home, {hook_event_name:'SessionStart',session_id:'linked'}, env);
+      assert.match(JSON.parse(blocked.stdout).systemMessage, /queue busy/);
+      await hookAsync(home, {}, env, ['--flush']);
+      assert.equal(uploads, 1);
+      assert.deepEqual(rows(home), [pending]);
+      rmSync(lock);
+    }
     await hookAsync(home, {}, env, ['--flush']);
     assert.equal(uploads, 2);
     assert.deepEqual(rows(home), []);

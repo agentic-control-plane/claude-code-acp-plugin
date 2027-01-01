@@ -1585,7 +1585,9 @@ function isolateLocalHistory() {
     if (queuedRows(lines).length === lines.length) {
       // A detached sender cannot surface stderr. Check that pruning is
       // possible in the foreground before announcing or starting an upload.
-      if (existsSync(join(ACP_DIR, 'ledger.write-lock'))) withQueueLock(() => {});
+      const lock = lstatSync(join(ACP_DIR, 'ledger.write-lock'), { throwIfNoEntry: false });
+      if (lock && !lock.isDirectory()) throw Error('ledger busy');
+      if (lock) withQueueLock(() => {});
       return true;
     }
     return withQueueLock(migrateQueue);
