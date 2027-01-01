@@ -1482,6 +1482,7 @@ const ENGINE = await loadEngine();
 /** Append one row for a call the gateway did not see. Bounded: past the
  *  size cap the oldest half is dropped. Never throws, never blocks. */
 function ledgerRecord(input, d) {
+  if (!ledgerReady) return;
   try {
     const ev = typeof input?.hook_event_name === "string" ? input.hook_event_name : "PreToolUse";
     if (ev !== "PreToolUse") return;
@@ -1521,37 +1522,38 @@ function queuedRows(lines) {
 }
 
 // An older hook sharing this HOME would flush the whole queue. Before any
-// new work, isolate legacy records from that reader as well. Move the queue
-// aside first, so concurrent writers can append to a fresh queue; never
-// truncate it or replace those appends. The snapshot survives any failure.
+// new work, archive private rows first. The original queue stays in place
+// until both writes finish; a process interruption can never orphan it.
 function isolateLocalHistory() {
-  let dir;
   try {
-    const stat = lstatSync(LEDGER);
-    if (!stat.isFile() || stat.nlink !== 1 || !stat.size) return;
-    const split = text => text.split('\n').filter(Boolean);
-    const initial = split(readFileSync(LEDGER, 'utf8'));
-    if (queuedRows(initial).length === initial.length) return;
-    dir = mkdtempSync(join(ACP_DIR, 'private-history-'));
-    const snapshot = join(dir, 'pending.jsonl');
-    const now = lstatSync(LEDGER);
-    if (stat.ino !== now.ino || stat.dev !== now.dev || !now.isFile()) return;
-    renameSync(LEDGER, snapshot);
-    chmodSync(snapshot, 0o600);
-    const original = readFileSync(snapshot, 'utf8');
-    const lines = split(original);
+    const stat = lstatSync(LEDGER, { throwIfNoEntry: false });
+    if (!stat) return true;
+    if (!stat.isFile() || stat.nlink !== 1) throw Error('unsafe ledger');
+    if (!stat.size) return true;
+    const original = readFileSync(LEDGER, 'utf8');
+    const lines = original.split('\n').filter(Boolean);
     const eligible = new Set(queuedRows(lines).map(entry => entry.index));
+    if (eligible.size === lines.length) return true;
+    const dir = mkdtempSync(join(ACP_DIR, 'private-history-'));
+    const archive = join(dir, 'local.jsonl');
+    const replacement = join(dir, 'queue.tmp');
     const privateLines = lines.filter((_, i) => !eligible.has(i));
-    if (privateLines.length) writeFileSync(join(dir, 'local.jsonl'), privateLines.join('\n') + '\n', { mode: 0o600, flag: 'wx' });
-    if (eligible.size) appendFileSync(LEDGER, [...eligible].map(i => lines[i]).join('\n') + '\n', { mode: 0o600, flag: constants.O_WRONLY | constants.O_APPEND | constants.O_CREAT | (constants.O_NOFOLLOW ?? 0) });
-    if (readFileSync(snapshot, 'utf8') === original) unlinkSync(snapshot);
-  } catch (err) {
-    if (err.code !== 'ENOENT' || dir) process.stderr.write('[ACP] Could not finish separating legacy local history. Check ~/.acp before using an older hook.\n');
+    const pending = [...eligible].map(i => lines[i]);
+    writeFileSync(archive, privateLines.join('\n') + '\n', { mode: 0o600, flag: 'wx' });
+    writeFileSync(replacement, pending.length ? pending.join('\n') + '\n' : '', { mode: 0o600, flag: 'wx' });
+    const now = lstatSync(LEDGER);
+    if (stat.ino !== now.ino || stat.dev !== now.dev || !now.isFile() || now.nlink !== 1 || readFileSync(LEDGER, 'utf8') !== original) throw Error('ledger changed');
+    renameSync(replacement, LEDGER);
+    return true;
+  } catch {
+    process.stderr.write('[ACP] Local history migration incomplete: upload queue disabled. Check ~/.acp/ledger.jsonl before using an older hook.\n');
+    return false;
   }
 }
-isolateLocalHistory();
+const ledgerReady = isolateLocalHistory();
 
 function ledgerCount() {
+  if (!ledgerReady) return 0;
   try { return queuedRows(readFileSync(LEDGER, "utf8").split("\n")).length; } catch { return 0; }
 }
 
@@ -1629,7 +1631,7 @@ function applyOfflineFloors(input, mode) {
  *  Runs in a detached child (`govern.mjs --flush`), never in the hook. A
  *  failed batch sets a backoff so an outage does not retry on every call. */
 async function flushLedger() {
-  if (!token) return;
+  if (!token || !ledgerReady) return;
   let lines;
   try { lines = readFileSync(LEDGER, "utf8").split("\n").filter(Boolean); } catch { return; }
   if (!lines.length) return;
@@ -1673,7 +1675,7 @@ async function flushLedger() {
 
 /** Spawn the flush when there is something to send, at most once a minute. */
 function maybeSpawnFlush() {
-  if (!token) return;
+  if (!token || !ledgerReady) return;
   try { if (!(statSync(LEDGER).size > 0)) return; } catch { return; }
   const lock = join(ACP_DIR, "ledger.flush-lock");
   try { if (Date.now() - statSync(lock).mtimeMs < LEDGER_FLUSH_LOCK_MS) return; } catch { /* no lock */ }

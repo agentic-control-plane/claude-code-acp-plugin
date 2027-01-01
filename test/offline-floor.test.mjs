@@ -10,7 +10,7 @@ import { test, before, after } from "node:test";
 import assert from "node:assert/strict";
 import { spawn, spawnSync } from "node:child_process";
 import { createServer } from "node:http";
-import { mkdtempSync, mkdirSync, writeFileSync, readFileSync, readdirSync, rmSync, existsSync, statSync } from "node:fs";
+import { mkdtempSync, mkdirSync, writeFileSync, readFileSync, readdirSync, rmSync, existsSync, statSync, linkSync, symlinkSync } from "node:fs";
 import { tmpdir } from "node:os";
 import { join, dirname } from "node:path";
 import { fileURLToPath } from "node:url";
@@ -210,6 +210,37 @@ function archived(home) {
     return readFileSync(path, 'utf8').trim().split('\n').map(JSON.parse);
   });
 }
+
+test('an interrupted migration retries the intact queue without dropping pending rows', () => {
+  const home = freshHome();
+  try {
+    const local = { mode: 'local-policy', input_preview: 'private-fixture' };
+    const pending = { mode: 'unreachable', id: 'e'.repeat(32) };
+    const dir = mkdtempSync(join(home, '.acp', 'private-history-'));
+    writeFileSync(join(dir,'local.jsonl'), JSON.stringify(local) + '\n', {mode: 0o600});
+    writeFileSync(join(dir,'queue.tmp'), JSON.stringify(pending) + '\n', {mode: 0o600});
+    writeFileSync(LEDGER(home), [local, pending].map(r => JSON.stringify(r)).join('\n') + '\n');
+    for (let i = 0; i < 2; i++) {
+      assert.equal(hook(home, pre('echo ok'), { ACP_LOCAL: '1' }).status, 0);
+      assert.deepEqual(rows(home), [pending]);
+    }
+    assert.ok(archived(home).every(row => row.mode === 'local-policy'));
+  } finally { rmSync(home, {recursive:true,force:true}); }
+});
+
+for (const link of [linkSync, symlinkSync]) test(`migration refuses ${link.name} without touching its target`, {skip: process.platform === 'win32' && link === symlinkSync}, () => {
+  const home = freshHome();
+  try {
+    const real = join(home, 'target');
+    const text = JSON.stringify({mode: 'local-policy'}) + '\n';
+    writeFileSync(real, text);
+    link(real, LEDGER(home));
+    const result = hook(home, pre('echo ok'));
+    assert.match(result.stderr, /migration incomplete: upload queue disabled/);
+    assert.equal(readFileSync(real,'utf8'),text);
+    assert.equal(existsSync(join(home,'.acp','ledger.flush-lock')), false);
+  } finally { rmSync(home, {recursive:true,force:true}); }
+});
 
 test("local-to-connected never queues or uploads local history, including older interleaved rows", async () => {
   const home = freshHome();
