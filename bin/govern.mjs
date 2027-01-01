@@ -1505,13 +1505,12 @@ function withQueueLock(action) {
           if (!name) { rmdirSync(lock); continue; }
           const pid = /^(\d+)-[\w-]{6}$/.exec(name)?.[1];
           if (pid) {
-            // A crash followed by PID reuse must not disable the queue.
-            const age = Date.now() - lstatSync(join(lock, name)).mtimeMs;
-            if (age > 120_000) release(name);
-            else {
-              try { process.kill(Number(pid), 0); }
-              catch (e) { if (e.code === 'ESRCH') release(name); }
-            }
+            // Elapsed time is not evidence of death: a sleeping laptop can
+            // resume inside the critical section. Only reap a confirmed dead
+            // process. A live or inaccessible PID means bounded wait, never
+            // concurrent writes. An uncertain owner requires manual recovery.
+            try { process.kill(Number(pid), 0); }
+            catch (e) { if (e.code === 'ESRCH') release(name); }
           }
         } catch { /* lock just released */ }
         Atomics.wait(wait, 0, 0, 5);
@@ -1552,7 +1551,9 @@ function ledgerRecord(input, d) {
       }
       appendFileSync(LEDGER, `${JSON.stringify(row)}\n`, {mode: 0o600});
     });
-  } catch { /* the ledger is best-effort — never block a call on it */ }
+  } catch (err) {
+    if (err.message === 'ledger busy') process.stderr.write('[ACP] Upload queue busy; call not queued. Check ~/.acp/ledger.write-lock.\n');
+  }
 }
 
 // Older hooks also queued local-policy history. Do not transmit those rows,

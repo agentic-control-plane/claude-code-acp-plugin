@@ -211,15 +211,37 @@ function archived(home) {
   });
 }
 
-for (const kind of ['dead', 'expired', 'empty']) test(`recover ${kind} queue lock`, () => {
+test('a live writer surviving sleep retains its lock until it finishes', () => {
+  const home = freshHome();
+  try {
+    const lock = join(home, '.acp', 'ledger.write-lock');
+    mkdirSync(lock);
+    const marker = join(lock, `${process.pid}-ABC123`);
+    writeFileSync(marker, '');
+    utimesSync(marker, 1, 1);
+    const local = { mode: 'local-policy', input_preview: 'private-fixture' };
+    writeFileSync(LEDGER(home), JSON.stringify(local) + '\n');
+    const held = hook(home, pre('echo test'), { ACP_LOCAL: '1' });
+    assert.match(held.stderr, /queue busy/);
+    assert.ok(existsSync(marker));
+    assert.deepEqual(rows(home), [local]);
+    // The original owner resumes, finishes its append and releases.
+    const pending = { mode: 'no-key', id: 'resumed' };
+    writeFileSync(LEDGER(home), JSON.stringify(pending) + '\n', {flag:'a'});
+    rmSync(lock, {recursive:true});
+    assert.equal(hook(home, pre('echo test'), { ACP_LOCAL: '1' }).status, 0);
+    assert.deepEqual(rows(home), [pending]);
+    assert.deepEqual(archived(home), [local]);
+  } finally { rmSync(home, {recursive:true,force:true}); }
+});
+
+for (const kind of ['dead', 'empty']) test(`recover ${kind} queue lock`, () => {
   const home = freshHome();
   try {
     const lock = join(home, '.acp', 'ledger.write-lock');
     mkdirSync(lock);
     if (kind !== 'empty') {
-      const marker = join(lock, `${kind === 'dead' ? 2147483646 : process.pid}-ABC123`);
-      writeFileSync(marker, '');
-      if (kind === 'expired') utimesSync(marker, 1, 1);
+      writeFileSync(join(lock, '2147483646-ABC123'), '');
     }
     const r = hook(home, pre('echo ok'));
     assert.equal(rows(home).length, 1, r.stderr);
