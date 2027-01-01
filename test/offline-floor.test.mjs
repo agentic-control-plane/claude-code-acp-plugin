@@ -235,13 +235,22 @@ test('a live writer surviving sleep retains its lock until it finishes', () => {
   } finally { rmSync(home, {recursive:true,force:true}); }
 });
 
-for (const kind of ['dead', 'empty']) test(`recover ${kind} queue lock`, () => {
+for (const kind of ['foreign', 'invalid', 'empty']) test(`queue lock with ${kind} owner and missing or empty ledger`, () => {
   const home = freshHome();
   try {
     const lock = join(home, '.acp', 'ledger.write-lock');
-    mkdirSync(lock);
+    if (kind === 'invalid') writeFileSync(lock, 'not a directory');
+    else mkdirSync(lock);
+    if (kind === 'foreign') writeFileSync(join(lock, '2147483646-ABC123'), '');
     if (kind !== 'empty') {
-      writeFileSync(join(lock, '2147483646-ABC123'), '');
+      for (const empty of [false,true]) {
+        if (empty) writeFileSync(LEDGER(home), '');
+        const result = hook(home, pre('echo ok'));
+        assert.match(result.stderr, /queue busy/);
+        assert.ok(existsSync(lock));
+        assert.deepEqual(rows(home), []);
+      }
+      rmSync(lock, {recursive:true});
     }
     const r = hook(home, pre('echo ok'));
     assert.equal(rows(home).length, 1, r.stderr);

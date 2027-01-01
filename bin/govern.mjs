@@ -1498,21 +1498,12 @@ function withQueueLock(action) {
     for (let retry = 0; retry < 100; retry++) {
       try { renameSync(tmp, lock); acquired = true; break; }
       catch (err) {
-        if (!['ENOTEMPTY','EEXIST','EACCES','EPERM'].includes(err.code)) throw err;
-        try {
-          if (!lstatSync(lock).isDirectory()) throw Error('unexpected lock type');
-          const [name] = readdirSync(lock);
-          if (!name) { rmdirSync(lock); continue; }
-          const pid = /^(\d+)-[\w-]{6}$/.exec(name)?.[1];
-          if (pid) {
-            // Elapsed time is not evidence of death: a sleeping laptop can
-            // resume inside the critical section. Only reap a confirmed dead
-            // process. A live or inaccessible PID means bounded wait, never
-            // concurrent writes. An uncertain owner requires manual recovery.
-            try { process.kill(Number(pid), 0); }
-            catch (e) { if (e.code === 'ESRCH') release(name); }
-          }
-        } catch { /* lock just released */ }
+        if (!['ENOTEMPTY','EEXIST','EACCES','EPERM','ENOTDIR'].includes(err.code)) throw err;
+        // A populated lock may belong to a suspended process or a different
+        // PID namespace. Never evict another owner on PID or age evidence.
+        const current = lstatSync(lock, {throwIfNoEntry:false});
+        if (current && !current.isDirectory()) throw Error('ledger busy');
+        try { rmdirSync(lock); } catch { /* only an empty lock is reclaimable */ }
         Atomics.wait(wait, 0, 0, 5);
       }
     }
@@ -1552,7 +1543,7 @@ function ledgerRecord(input, d) {
       appendFileSync(LEDGER, `${JSON.stringify(row)}\n`, {mode: 0o600});
     });
   } catch (err) {
-    if (err.message === 'ledger busy') process.stderr.write('[ACP] Upload queue busy; call not queued. Check ~/.acp/ledger.write-lock.\n');
+    process.stderr.write('[ACP] Call not queued. Check ~/.acp/ledger.write-lock and ledger.jsonl.\n');
   }
 }
 
@@ -1575,6 +1566,10 @@ function queuedRows(lines) {
 let queueWarning = null;
 function isolateLocalHistory() {
   try {
+    // Validate even when no ledger exists: the next append also needs this lock.
+    const lock = lstatSync(join(ACP_DIR, 'ledger.write-lock'), { throwIfNoEntry: false });
+    if (lock && !lock.isDirectory()) throw Error('ledger busy');
+    if (lock) withQueueLock(() => {});
     const stat = lstatSync(LEDGER, {throwIfNoEntry:false});
     if (!stat) return true;
     if (!stat.isFile() || stat.nlink !== 1) throw Error('unsafe ledger');
@@ -1582,14 +1577,7 @@ function isolateLocalHistory() {
     // Avoid serializing readers of an eligible-only queue. Re-read inside
     // the lock only when migration is necessary. Flush filters independently.
     const lines = readFileSync(LEDGER, 'utf8').split('\n').filter(Boolean);
-    if (queuedRows(lines).length === lines.length) {
-      // A detached sender cannot surface stderr. Check that pruning is
-      // possible in the foreground before announcing or starting an upload.
-      const lock = lstatSync(join(ACP_DIR, 'ledger.write-lock'), { throwIfNoEntry: false });
-      if (lock && !lock.isDirectory()) throw Error('ledger busy');
-      if (lock) withQueueLock(() => {});
-      return true;
-    }
+    if (queuedRows(lines).length === lines.length) return true;
     return withQueueLock(migrateQueue);
   } catch (err) {
     queueWarning = err.message === 'ledger busy'
