@@ -24,14 +24,17 @@ const homes = [];
 const servers = [];
 after(() => {
   for (const s of servers) { s.closeAllConnections?.(); s.close(); }
-  // A detached ledger flush can finish writing during teardown (ENOTEMPTY).
-  for (const h of homes) rmSync(h, { recursive: true, force: true, maxRetries: 4 });
+  for (const h of homes) rmSync(h, { recursive: true, force: true });
 });
 
 function freshHome() {
   const home = mkdtempSync(join(tmpdir(), "acp-never-connected-"));
   homes.push(home);
   mkdirSync(join(home, ".acp"), { recursive: true });
+  // This suite checks first-contact decisions, not upload scheduling. Model a
+  // recent flush so no detached worker outlives the deliberately dead gateway
+  // and races HOME teardown. offline-floor.test.mjs covers real flush workers.
+  writeFileSync(join(home, ".acp", "ledger.flush-lock"), "fixture");
   return home;
 }
 
