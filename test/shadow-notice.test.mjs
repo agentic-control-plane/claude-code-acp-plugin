@@ -18,7 +18,7 @@
 import { test, before, after } from "node:test";
 import assert from "node:assert/strict";
 import { spawn } from "node:child_process";
-import { mkdtempSync, mkdirSync, writeFileSync, rmSync } from "node:fs";
+import { mkdtempSync, mkdirSync, writeFileSync, readFileSync, rmSync } from "node:fs";
 import { createServer } from "node:http";
 import { tmpdir } from "node:os";
 import { join, dirname } from "node:path";
@@ -60,13 +60,13 @@ after(() => {
 // NOTE: async spawn, not spawnSync — the stub server lives in THIS
 // process, and spawnSync would block the event loop, so the hook's fetch
 // could never be answered (it would time out and silently pass).
-function postHook(env = {}) {
+function postHook(env = {}, session = "sess-shadow-1") {
   const input = {
     hook_event_name: "PostToolUse",
     tool_name: "Bash",
     tool_input: { command: "rm -rf build/" },
     tool_response: "removed build/",
-    session_id: "sess-shadow-1",
+    session_id: session,
   };
   return new Promise((resolve, reject) => {
     const child = spawn(process.execPath, [GOVERN], {
@@ -132,6 +132,14 @@ test("block keeps a separate receipt and removes terminal codes", async () => {
   nextResponse = { action: "block", reason: "policy", notice: "\u001b[31mreceipt\u001b[0m\u0007" };
   assert.equal((await postHook()).systemMessage, "[ACP] Blocked: policy\nreceipt");
   assert.equal((await postHook({ ACP_SHADOW: "off" })).systemMessage, "[ACP] Blocked: policy");
+});
+
+test("a control-only notice is not counted and does not hide an overdue update", async () => {
+  nextResponse = { action: "pass", notice: "\u001b[31m\u0007", latestVersion: "99.0.0" };
+  const out = await postHook({}, "empty-notice");
+  assert.match(out.systemMessage, /outdated/);
+  const stats = JSON.parse(readFileSync(join(HOME, ".acp", "session-stats", "empty-notice.json"), "utf8"));
+  assert.equal(stats.notices, 0);
 });
 
 test("pass with no notice stays silent", async () => {

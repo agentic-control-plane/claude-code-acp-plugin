@@ -81,6 +81,7 @@ before(async () => {
     req.on("data", (c) => { raw += c; });
     req.on("end", () => {
       res.setHeader("content-type", "application/json");
+      if (req.url === "/api/v1/scoped-tokens") { res.writeHead(409); res.end("{}"); return; }
       if (req.url !== "/govern/tool-use") { res.end(JSON.stringify({ action: "pass" })); return; }
       res.end(JSON.stringify(raw.includes('"sandbox.deny"') ? { decision: "deny", reason: "sandbox deny" } : nextResponse));
     });
@@ -100,11 +101,11 @@ beforeEach(() => {
 
 // Explicit env (never spread process.env): a launcher's ACP_KEY, or the
 // runner's own provider base URLs, would silence the notice from outside.
-function preHook(sessionId, { env = {}, tool = "Bash", home = HOME, transcript = TRANSCRIPT } = {}) {
+function preHook(sessionId, { env = {}, tool = "Bash", command = "ls -la", home = HOME, transcript = TRANSCRIPT } = {}) {
   const input = {
     hook_event_name: "PreToolUse",
     tool_name: tool,
-    tool_input: { command: "ls -la" },
+    tool_input: { command },
     cwd: "/tmp",
     ...(sessionId === undefined ? {} : { session_id: sessionId }),
     // Claude Code names the session transcript on every payload; that is
@@ -195,8 +196,12 @@ test("an ask is unchanged and carries no notice", async () => {
 });
 
 test("tool-only upgrade line appears once alongside the notice and warning", async () => {
-  nextResponse = { decision: "allow", warning: "over plan", notice: "receipt", upgrade_notice: "upgrade now" };
+  nextResponse = { decision: "allow", warning: "over plan\u0007", notice: "\u001b[31mreceipt\u001b[0m", upgrade_notice: "upgrade\nnow" };
   const opts = { env: { ACP_KEY: "test" } };
+  const denied = await preHook("upgrade-vendor", { ...opts, command: "gh repo list" });
+  assert.equal(denied.hookSpecificOutput.permissionDecision, "deny");
+  assert.equal(existsSync(join(HOME, ".acp", ".upgrade-notice")), false);
+  nextResponse.latestVersion = "99.0.0";
   assert.equal((await preHook("upgrade-a", opts)).systemMessage, "⚠ over plan\nreceipt\nupgrade now");
   assert.doesNotMatch((await preHook("upgrade-b", opts)).systemMessage, /upgrade now/);
 });
