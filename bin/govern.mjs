@@ -54,6 +54,7 @@ import { join, isAbsolute } from "path";
 import { createHash } from "crypto";
 import { pathToFileURL, fileURLToPath } from "url";
 import { spawn } from "child_process";
+import { stripVTControlCharacters } from "node:util";
 
 // Data-plane base. Vendor egress proxying (e.g. GH_HOST → /api/v3) must
 // stay on the main gateway — those routes are not served by the
@@ -599,7 +600,7 @@ const ACP_GOVERN = ACP_DEV_BASE ?? resolveAcpBase(
 // hook is also installed standalone (~/.acp/govern.mjs) with no plugin.json
 // beside it. Agreement with plugin.json / marketplace.json is enforced by
 // scripts/validate-manifest.mjs and test/plugin-version.test.mjs.
-const PLUGIN_VERSION = "0.36.15";
+const PLUGIN_VERSION = "0.36.16";
 
 // Self-check (`govern.mjs --self-check`): does THIS copy of the hook, with
 // the decide.mjs beside it, load and give the expected verdicts? Each fixed
@@ -1033,6 +1034,10 @@ const POST_HOOK_PAYLOAD_CEILING = 200 * 1024;
 // code so it is applied consistently.
 function stripControl(v) {
   return String(v ?? "").replace(/[\u0000-\u0008\u000b-\u001f\u007f-\u009f‪-‮⁦-⁩]/g, " ");
+}
+
+function noticeLine(value) {
+  return typeof value === "string" ? stripControl(stripVTControlCharacters(value)).replace(/[\r\n\t\u2028\u2029]+/g, " ").trim() : "";
 }
 
 // ── Rewrites: apply what the gateway asks for, claim only what happened ──
@@ -2631,6 +2636,7 @@ async function handlePreToolUse() {
   // warned into the void and a fail-open was silent at the terminal.
   // Relayed every time it arrives: the server owns the frequency.
   let wireWarning = null;
+  let preUpgrade = null;
   // Validated modified_input from the gateway, applied by exitAllow and the
   // vendor-token path; null when absent, not declared, or malformed.
   let inputRewrite = null;
@@ -2685,12 +2691,16 @@ async function handlePreToolUse() {
           ask(verdict.reason || "approval required", verdict);
           return;
         }
+        if (verdict?.decision !== undefined && verdict.decision !== "allow") {
+          denyByPolicy("unrecognized decision — the ACP hook needs an update", "terminal", {});
+          return;
+        }
       }
       denyGatewayError(res.status, res.statusText, code);
       return;
     }
     const data = answer.data;
-    staleNotice = staleHookNotice(res, data);
+    staleNotice = staleHookNoticeDetail(res, data);
     recoveryLine = checkOutageRecovery();
     markFirstContact(ACP_DIR, `${ACP_CLIENT}/${PLUGIN_VERSION}`);
     if (data.decision === "deny") {
@@ -2701,6 +2711,12 @@ async function handlePreToolUse() {
       ask(data.reason || "approval required", data);
       return;
     }
+    // A newer verdict is not an outage. Keep legacy responses without a
+    // decision compatible, but never treat an unknown explicit verdict as allow.
+    if (data.decision !== undefined && data.decision !== "allow") {
+      denyByPolicy("unrecognized decision — the ACP hook needs an update", "terminal", {});
+      return;
+    }
     // decision is allow (or unspecified) — continue to step 2.
     policyAllowed = true;
     // Advisory `notice` on an allow (#692 tier divergence, #768 trifecta
@@ -2708,12 +2724,10 @@ async function handlePreToolUse() {
     // on whatever the policy decided. Relay each CLASS once per session so
     // the human learns about it without per-call spam, and so a tier flag
     // does not silence a later trifecta notice (#1502).
-    if (!data.pii && typeof data.notice === "string" && data.notice.trim() && firstNoticeOfClassThisSession(data.notice)) {
-      tierNotice = data.notice;
-    }
-    if (typeof data.warning === "string" && data.warning.trim()) {
-      wireWarning = data.warning.trim();
-    }
+    const notice = noticeLine(data.notice);
+    if (!data.pii && notice && firstNoticeOfClassThisSession(notice)) tierNotice = notice;
+    wireWarning = noticeLine(data.warning);
+    preUpgrade = noticeLine(data.upgrade_notice);
     // PII rewrite (see pickInputRewrite): apply what the gateway asked for,
     // and print its line verbatim on every call (not once per class) only
     // if the claim is true. A rewrite that could not be applied is dropped.
@@ -2738,7 +2752,14 @@ async function handlePreToolUse() {
   // session's marker), so the result is memoized for any second read.
   let unpricedNotice;
   function allowSystemMessage() {
-    const parts = [recoveryLine, tierNotice, wireWarning, staleNotice].filter((s) => typeof s === "string" && s.trim());
+    // Only consume the shared SessionStart marker on an actual allow exit:
+    // vendor connection checks may still deny after the policy response.
+    const upgrade = preUpgrade && shouldNoticeNow({ markerPath: UPGRADE_NOTICE_MARKER, ttlMs: UPGRADE_NOTICE_TTL_MS });
+    const summary = upgrade
+      ? [wireWarning && `⚠ ${wireWarning}`, tierNotice, preUpgrade].filter(Boolean).join("\n")
+      : [tierNotice, wireWarning].filter(Boolean).join(" ");
+    const stale = staleNotice && (staleNotice.belowMin || !upgrade) ? staleNotice.text : null;
+    const parts = [recoveryLine, summary, stale].filter((s) => typeof s === "string" && s.trim());
     if (unpricedNotice === undefined) unpricedNotice = claimUnpricedNotice();
     if (unpricedNotice) parts.push(unpricedNotice);
     return parts.length ? parts.join(" ") : null;
@@ -3140,14 +3161,15 @@ async function handlePostToolUse() {
     }
     let piiText = null;
     try { piiText = piiLine(data, outRewrite !== null); } catch { /* fail open, silent */ }
-    const isShadow = !piiText && !SHADOW_OFF && typeof data.notice === "string" && data.notice.trim() !== "";
+    const notice = noticeLine(data.notice);
+    const isShadow = !piiText && !SHADOW_OFF && !!notice;
     // notice_lever marks a "cost" lever notice (#1349/#1350 part 1:
     // expensive_run, context_threshold, tool_output_bloat, repeat_approval,
     // ...); a notice with no lever is the older shadow-mode counterfactual.
     // Both use the same `notice` text on the human channel — this only
     // decides which per-turn bucket it counts against for the Stop line.
     const hasLever = typeof data.notice_lever === "string" && data.notice_lever.trim() !== "";
-    const noticed = isShadow;
+    const noticed = isShadow && (!flagged || (data.action === "block" && !data.pii && !/PII/i.test(String(data.reason ?? ""))));
     bumpReceiptStats(input.session_id, {
       calls: 1,
       flagged: flagged ? 1 : 0,
@@ -3181,14 +3203,18 @@ async function handlePostToolUse() {
       sysParts.push(withStale(`[ACP] ${piiDetail()}`));
     } else if (flagged) {
       const extra = blockNotApplied && isPlainObject(data.pii) ? ` (${piiDetail()})` : "";
-      sysParts.push(withStale(`[ACP] ${data.action === "block" ? "Blocked" : "Flagged"}: ${data.reason || "governance policy"}${extra}`));
+      const blockLine = `[ACP] ${data.action === "block" ? "Blocked" : "Flagged"}: ${data.reason || "governance policy"}${extra}`;
+      // Retain a separate human receipt after a block. Never repeat a PII
+      // removal claim when a replacement could not actually be applied.
+      const receipt = noticed ? notice : "";
+      sysParts.push(withStale(receipt ? `${blockLine}\n${receipt}` : blockLine));
     } else if (isShadow) {
       // Shadow-mode counterfactual (gatewaystack-connect#607) / lever notice
       // (#1349): the server sends a fully-formed human line for audit-mode
       // tenants or a specific cost/behavior lever. Advisory only; frequency
       // caps are server-side. ACP_SHADOW=off is the client-side belt to the
       // server's suspenders (the tenant-level shadowNotices:false disable).
-      sysParts.push(withStale(data.notice));
+      sysParts.push(withStale(notice));
     } else if (staleNotice) {
       sysParts.push(staleNotice);
     }
@@ -3339,9 +3365,7 @@ async function handleSessionStart() {
     // the older model-facing `data.notice` upgrade text per CONTRACT.md §4:
     // when present, it is shown to the human only, at most once per 24h
     // per machine, and the older text is NOT also forwarded to the model.
-    const newUpgrade = data && typeof data.upgrade_notice === "string" && data.upgrade_notice.trim()
-      ? data.upgrade_notice.trim()
-      : null;
+    const newUpgrade = noticeLine(data?.upgrade_notice) || null;
     const upgradeNotice = !newUpgrade && data && typeof data.notice === "string" && data.notice.trim()
       ? data.notice.trim()
       : null;

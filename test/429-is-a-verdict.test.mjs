@@ -66,6 +66,27 @@ function runHook(base, { tier = "unattended" } = {}) {
   });
 }
 
+test("a successful response with an unknown explicit decision blocks even an interactive session", async () => {
+  const { server, base } = await stubGateway(200, { decision: "future-verdict" });
+  try {
+    const r = await runHook(base, { tier: "interactive" });
+    assert.equal(r.decision, "deny");
+    assert.match(r.message, /unrecognized decision/);
+    assert.doesNotMatch(r.message, /future-verdict/);
+  } finally { server.close(); }
+});
+
+for (const [status, body, expected] of [[429, {decision: 'future-verdict'}, 'deny'], [200, {decision: null}, 'deny'], [200, {}, 'allow']]) {
+  test(`HTTP ${status} ${JSON.stringify(body)} → ${expected}`, async () => {
+    const { server, base } = await stubGateway(status, body);
+    try {
+      const r = await runHook(base, { tier: 'interactive' });
+      assert.equal(r.decision, expected);
+      if (expected === 'deny') assert.match(r.message, /unrecognized decision/);
+    } finally { server.close(); }
+  });
+}
+
 test("429 deny body blocks an INTERACTIVE session (was: fail-open, rate limit unenforced)", async () => {
   const { server, base } = await stubGateway(429, { decision: "deny", reason: "rate-limited — wait for the window to reset" });
   try {
