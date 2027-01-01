@@ -10,7 +10,7 @@ import { test, before, after } from "node:test";
 import assert from "node:assert/strict";
 import { spawn, spawnSync } from "node:child_process";
 import { createServer } from "node:http";
-import { mkdtempSync, mkdirSync, writeFileSync, readFileSync, rmSync, existsSync, statSync } from "node:fs";
+import { mkdtempSync, mkdirSync, writeFileSync, readFileSync, readdirSync, rmSync, existsSync, statSync } from "node:fs";
 import { tmpdir } from "node:os";
 import { join, dirname } from "node:path";
 import { fileURLToPath } from "node:url";
@@ -202,6 +202,15 @@ function fakeGateway(handler) {
   });
 }
 
+function archived(home) {
+  const dir = join(home, '.acp');
+  return readdirSync(dir).filter(f => f.startsWith('private-history-')).flatMap(f => {
+    const path = join(dir, f, 'local.jsonl');
+    if (process.platform !== 'win32') assert.equal(statSync(path).mode & 0o777, 0o600);
+    return readFileSync(path, 'utf8').trim().split('\n').map(JSON.parse);
+  });
+}
+
 test("local-to-connected never queues or uploads local history, including older interleaved rows", async () => {
   const home = freshHome();
   const gw = await fakeGateway((req, res) => res.end(JSON.stringify({ok: true})));
@@ -220,7 +229,8 @@ test("local-to-connected never queues or uploads local history, including older 
     assert.equal((await hookAsync(home, {}, env, ['--flush'])).status, 0);
     assert.equal(gw.received.length, 1);
     assert.deepEqual(gw.received[0].body.rows, pending);
-    assert.deepEqual(rows(home), [privateRow, privateRow]);
+    assert.deepEqual(rows(home), []);
+    assert.deepEqual(archived(home), [privateRow, privateRow, privateRow]);
   } finally { gw.server.close(); rmSync(home, { recursive: true, force: true }); }
 });
 
@@ -291,9 +301,10 @@ test('automatic flush ignores local-only history until eligible work arrives', a
     assert.match(later.stdout, /1 tool call recorded while ACP could not see/);
     assert.ok(existsSync(lock));
     const end = Date.now() + 8000;
-    while (Date.now() < end && rows(home).length > 1) await new Promise(resolve => setTimeout(resolve, 50));
+    while (Date.now() < end && rows(home).length > 0) await new Promise(resolve => setTimeout(resolve, 50));
     assert.deepEqual(gw.received.filter(r => r.url === '/govern/ledger/flush').map(r => r.body.rows), [[eligible]]);
-    assert.deepEqual(rows(home), [privateRow]);
+    assert.deepEqual(rows(home), []);
+    assert.deepEqual(archived(home), [privateRow, privateRow]);
   } finally { gw.server.close(); rmSync(home, {recursive: true, force: true, maxRetries: 4}); }
 });
 

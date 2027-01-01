@@ -1520,6 +1520,37 @@ function queuedRows(lines) {
   return rows;
 }
 
+// An older hook sharing this HOME would flush the whole queue. Before any
+// new work, isolate legacy records from that reader as well. Move the queue
+// aside first, so concurrent writers can append to a fresh queue; never
+// truncate it or replace those appends. The snapshot survives any failure.
+function isolateLocalHistory() {
+  let dir;
+  try {
+    const stat = lstatSync(LEDGER);
+    if (!stat.isFile() || stat.nlink !== 1 || !stat.size) return;
+    const split = text => text.split('\n').filter(Boolean);
+    const initial = split(readFileSync(LEDGER, 'utf8'));
+    if (queuedRows(initial).length === initial.length) return;
+    dir = mkdtempSync(join(ACP_DIR, 'private-history-'));
+    const snapshot = join(dir, 'pending.jsonl');
+    const now = lstatSync(LEDGER);
+    if (stat.ino !== now.ino || stat.dev !== now.dev || !now.isFile()) return;
+    renameSync(LEDGER, snapshot);
+    chmodSync(snapshot, 0o600);
+    const original = readFileSync(snapshot, 'utf8');
+    const lines = split(original);
+    const eligible = new Set(queuedRows(lines).map(entry => entry.index));
+    const privateLines = lines.filter((_, i) => !eligible.has(i));
+    if (privateLines.length) writeFileSync(join(dir, 'local.jsonl'), privateLines.join('\n') + '\n', { mode: 0o600, flag: 'wx' });
+    if (eligible.size) appendFileSync(LEDGER, [...eligible].map(i => lines[i]).join('\n') + '\n', { mode: 0o600, flag: constants.O_WRONLY | constants.O_APPEND | constants.O_CREAT | (constants.O_NOFOLLOW ?? 0) });
+    if (readFileSync(snapshot, 'utf8') === original) unlinkSync(snapshot);
+  } catch (err) {
+    if (err.code !== 'ENOENT' || dir) process.stderr.write('[ACP] Could not finish separating legacy local history. Check ~/.acp before using an older hook.\n');
+  }
+}
+isolateLocalHistory();
+
 function ledgerCount() {
   try { return queuedRows(readFileSync(LEDGER, "utf8").split("\n")).length; } catch { return 0; }
 }
