@@ -54,6 +54,7 @@ import { join, isAbsolute } from "path";
 import { createHash } from "crypto";
 import { pathToFileURL, fileURLToPath } from "url";
 import { spawn } from "child_process";
+import { stripVTControlCharacters } from "node:util";
 
 // Data-plane base. Vendor egress proxying (e.g. GH_HOST → /api/v3) must
 // stay on the main gateway — those routes are not served by the
@@ -599,7 +600,7 @@ const ACP_GOVERN = ACP_DEV_BASE ?? resolveAcpBase(
 // hook is also installed standalone (~/.acp/govern.mjs) with no plugin.json
 // beside it. Agreement with plugin.json / marketplace.json is enforced by
 // scripts/validate-manifest.mjs and test/plugin-version.test.mjs.
-const PLUGIN_VERSION = "0.36.15";
+const PLUGIN_VERSION = "0.36.16";
 
 // Self-check (`govern.mjs --self-check`): does THIS copy of the hook, with
 // the decide.mjs beside it, load and give the expected verdicts? Each fixed
@@ -2631,6 +2632,7 @@ async function handlePreToolUse() {
   // warned into the void and a fail-open was silent at the terminal.
   // Relayed every time it arrives: the server owns the frequency.
   let wireWarning = null;
+  let preUpgrade = null;
   // Validated modified_input from the gateway, applied by exitAllow and the
   // vendor-token path; null when absent, not declared, or malformed.
   let inputRewrite = null;
@@ -2701,6 +2703,12 @@ async function handlePreToolUse() {
       ask(data.reason || "approval required", data);
       return;
     }
+    // A newer verdict is not an outage. Keep legacy responses without a
+    // decision compatible, but never treat an unknown explicit verdict as allow.
+    if (data.decision !== undefined && data.decision !== "allow") {
+      denyByPolicy("unrecognized decision — update the ACP hook before retrying", "terminal", {});
+      return;
+    }
     // decision is allow (or unspecified) — continue to step 2.
     policyAllowed = true;
     // Advisory `notice` on an allow (#692 tier divergence, #768 trifecta
@@ -2709,10 +2717,16 @@ async function handlePreToolUse() {
     // the human learns about it without per-call spam, and so a tier flag
     // does not silence a later trifecta notice (#1502).
     if (!data.pii && typeof data.notice === "string" && data.notice.trim() && firstNoticeOfClassThisSession(data.notice)) {
-      tierNotice = data.notice;
+      tierNotice = stripControl(stripVTControlCharacters(data.notice)).trim();
     }
     if (typeof data.warning === "string" && data.warning.trim()) {
-      wireWarning = data.warning.trim();
+      wireWarning = stripControl(stripVTControlCharacters(data.warning)).trim();
+    }
+    // Some installed harnesses only send tool events, never SessionStart.
+    // Share the existing 24-hour marker so a session cannot show both.
+    if (typeof data.upgrade_notice === "string") {
+      const line = stripControl(stripVTControlCharacters(data.upgrade_notice)).trim();
+      if (line && shouldNoticeNow({ markerPath: UPGRADE_NOTICE_MARKER, ttlMs: UPGRADE_NOTICE_TTL_MS })) preUpgrade = line;
     }
     // PII rewrite (see pickInputRewrite): apply what the gateway asked for,
     // and print its line verbatim on every call (not once per class) only
@@ -2738,7 +2752,10 @@ async function handlePreToolUse() {
   // session's marker), so the result is memoized for any second read.
   let unpricedNotice;
   function allowSystemMessage() {
-    const parts = [recoveryLine, tierNotice, wireWarning, staleNotice].filter((s) => typeof s === "string" && s.trim());
+    const summary = preUpgrade
+      ? [wireWarning && `⚠ ${wireWarning}`, tierNotice, preUpgrade].filter(Boolean).join("\n")
+      : [tierNotice, wireWarning].filter(Boolean).join(" ");
+    const parts = [recoveryLine, summary, staleNotice].filter((s) => typeof s === "string" && s.trim());
     if (unpricedNotice === undefined) unpricedNotice = claimUnpricedNotice();
     if (unpricedNotice) parts.push(unpricedNotice);
     return parts.length ? parts.join(" ") : null;
@@ -3181,14 +3198,20 @@ async function handlePostToolUse() {
       sysParts.push(withStale(`[ACP] ${piiDetail()}`));
     } else if (flagged) {
       const extra = blockNotApplied && isPlainObject(data.pii) ? ` (${piiDetail()})` : "";
-      sysParts.push(withStale(`[ACP] ${data.action === "block" ? "Blocked" : "Flagged"}: ${data.reason || "governance policy"}${extra}`));
+      const blockLine = `[ACP] ${data.action === "block" ? "Blocked" : "Flagged"}: ${data.reason || "governance policy"}${extra}`;
+      // Retain a separate human receipt after a block. Never repeat a PII
+      // removal claim when a replacement could not actually be applied.
+      const receipt = data.action === "block" && isShadow && !data.pii
+        ? stripControl(stripVTControlCharacters(data.notice)).trim() : "";
+      sysParts.push(withStale(receipt ? `${blockLine}\n${receipt}` : blockLine));
     } else if (isShadow) {
       // Shadow-mode counterfactual (gatewaystack-connect#607) / lever notice
       // (#1349): the server sends a fully-formed human line for audit-mode
       // tenants or a specific cost/behavior lever. Advisory only; frequency
       // caps are server-side. ACP_SHADOW=off is the client-side belt to the
       // server's suspenders (the tenant-level shadowNotices:false disable).
-      sysParts.push(withStale(data.notice));
+      const notice = stripControl(stripVTControlCharacters(data.notice)).trim();
+      if (notice) sysParts.push(withStale(notice));
     } else if (staleNotice) {
       sysParts.push(staleNotice);
     }

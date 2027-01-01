@@ -128,6 +128,12 @@ test("block message is unchanged", async () => {
   assert.match(out.systemMessage, /^\[ACP\] Blocked: prompt-injection detected/);
 });
 
+test("block keeps a separate receipt and removes terminal codes", async () => {
+  nextResponse = { action: "block", reason: "policy", notice: "\u001b[31mreceipt\u001b[0m\u0007" };
+  assert.equal((await postHook()).systemMessage, "[ACP] Blocked: policy\nreceipt");
+  assert.equal((await postHook({ ACP_SHADOW: "off" })).systemMessage, "[ACP] Blocked: policy");
+});
+
 test("pass with no notice stays silent", async () => {
   nextResponse = { action: "pass" };
   assert.equal(await postHook(), null);

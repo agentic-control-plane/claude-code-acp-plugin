@@ -194,6 +194,13 @@ test("an ask is unchanged and carries no notice", async () => {
   assert.ok(!existsSync(marker("sess-ask-1")));
 });
 
+test("tool-only upgrade line appears once alongside the notice and warning", async () => {
+  nextResponse = { decision: "allow", warning: "over plan", notice: "receipt", upgrade_notice: "upgrade now" };
+  const opts = { env: { ACP_KEY: "test" } };
+  assert.equal((await preHook("upgrade-a", opts)).systemMessage, "⚠ over plan\nreceipt\nupgrade now");
+  assert.doesNotMatch((await preHook("upgrade-b", opts)).systemMessage, /upgrade now/);
+});
+
 test("wire warning + notice on one call → ONE JSON object carrying both", async () => {
   nextResponse = { decision: "allow", warning: WARNING };
   const out = await preHook("sess-warn-1");
