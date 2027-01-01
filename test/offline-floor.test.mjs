@@ -202,6 +202,28 @@ function fakeGateway(handler) {
   });
 }
 
+test("local-to-connected never queues or uploads local history, including older interleaved rows", async () => {
+  const home = freshHome();
+  const gw = await fakeGateway((req, res) => res.end(JSON.stringify({ok: true})));
+  const env = { ACP_BEARER_TOKEN: 'test-key', ACP_TEST_DEV_BASE: '1', ACP_GOVERN_BASE: `http://${[127,0,0,1].join('.')}:${gw.port}` };
+  try {
+    const local = hook(home, pre('echo local-only'), { ACP_LOCAL: '1' });
+    assert.equal(local.status, 0);
+    assert.equal(JSON.parse(readFileSync(join(home, '.acp', 'audit.jsonl'), 'utf8')).decision, 'allow');
+    assert.deepEqual(rows(home), []);
+    const privateRow = { mode: 'local-policy', input_preview: 'private-fixture' };
+    writeFileSync(LEDGER(home), JSON.stringify(privateRow) + '\n');
+    assert.equal((await hookAsync(home, {}, env, ['--flush'])).status, 0);
+    assert.equal(gw.received.length, 0);
+    const pending = [{mode: 'no-key', id: 'a'}, {mode: 'unreachable', id: 'b'}];
+    writeFileSync(LEDGER(home), [privateRow, pending[0], privateRow, pending[1]].map(r => JSON.stringify(r)).join('\n') + '\n');
+    assert.equal((await hookAsync(home, {}, env, ['--flush'])).status, 0);
+    assert.equal(gw.received.length, 1);
+    assert.deepEqual(gw.received[0].body.rows, pending);
+    assert.deepEqual(rows(home), [privateRow, privateRow]);
+  } finally { gw.server.close(); rmSync(home, { recursive: true, force: true }); }
+});
+
 test("--flush uploads the ledger in order, truncates on ack, and is idempotent by row id", async () => {
   const home = freshHome();
   writeFileSync(LEDGER(home), [

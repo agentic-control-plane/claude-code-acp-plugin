@@ -52,9 +52,9 @@ When ACP denies or blocks a call, the message starts with one of these prefixes 
 Whenever the gateway cannot see a call (no key on this machine yet, key present but gateway unreachable, or `--local` mode) the hook still does two things:
 
 1. **Applies the floors.** There is also an uninstall floor that guards ACP's own files. The hardline floor denies catastrophic commands: wiping root or home, formatting disks, fork bombs. The destructive floor asks a human before a force push, destructive SQL handed to a database client, a remote download piped into a shell, or a recursive delete outside the working directory. Everything else follows the outage rules above (interactive proceeds with a warning, unattended stays blocked); in `--local` mode your `policy.json` decides. The floors read what will *execute*, not what appears: a heredoc written to a file or a quoted string never trips them.
-2. **Records the call** to `~/.acp/ledger.jsonl`: tool, classification, decision, reason, timestamp, session. Bounded at 5 MB. Nothing leaves the machine without a key.
+2. **Records the call.** In `--local` mode, decisions stay in `~/.acp/audit.jsonl`. Starting with 0.36.17, the hook does not enqueue local decisions and skips any `local-policy` rows from older versions when you connect.
 
-When a key is connected (or the gateway comes back), the ledger uploads once, in the background, and the calls appear in your workspace audit with their original timestamps. Connect after two weeks of local use and the console shows two weeks of history. Buffered rows are a record, not a decision: they are never re-evaluated against workspace policy.
+In connected mode, calls made while a key is missing or rejected, or while the gateway is unreachable, are queued in `~/.acp/ledger.jsonl` (bounded at 5 MB). These rows include tool, classification, decision, reason, timestamp, session, working directory and up to 500 characters of tool input. They upload in the background once connected. Buffered rows are a record, not a decision: they are never re-evaluated against workspace policy.
 
 An owner or admin can switch the destructive floor off on the Policies page. The hardline floor cannot be configured.
 

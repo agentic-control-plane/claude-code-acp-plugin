@@ -600,7 +600,7 @@ const ACP_GOVERN = ACP_DEV_BASE ?? resolveAcpBase(
 // hook is also installed standalone (~/.acp/govern.mjs) with no plugin.json
 // beside it. Agreement with plugin.json / marketplace.json is enforced by
 // scripts/validate-manifest.mjs and test/plugin-version.test.mjs.
-const PLUGIN_VERSION = "0.36.16";
+const PLUGIN_VERSION = "0.36.17";
 
 // Self-check (`govern.mjs --self-check`): does THIS copy of the hook, with
 // the decide.mjs beside it, load and give the expected verdicts? Each fixed
@@ -624,7 +624,7 @@ const SELF_CHECK_CALLS = [
 ];
 
 // One call through a fresh hook process: null when the verdict is the
-// expected one, else what came back instead. The ledger row must agree with
+// expected one, else what came back instead. The audit or ledger row must agree with
 // stdout: an allow can be silent, and so is a hook that judged nothing.
 function selfCheckCall(call, { env: modeEnv, allowSource }, home) {
   return new Promise((resolve) => {
@@ -642,7 +642,8 @@ function selfCheckCall(call, { env: modeEnv, allowSource }, home) {
       if (status !== 0) return resolve(`hook ended with ${signal ?? `exit ${status}`}`);
       try {
         const verdict = stdout.trim() ? JSON.parse(stdout).hookSpecificOutput?.permissionDecision ?? "allow" : "allow";
-        const row = JSON.parse(readFileSync(join(home, ".acp", "ledger.jsonl"), "utf8"));
+        const file = modeEnv.ACP_LOCAL === "1" ? "audit.jsonl" : "ledger.jsonl";
+        const row = JSON.parse(readFileSync(join(home, ".acp", file), "utf8"));
         const source = call.source ?? allowSource;
         const ok = verdict === call.decision && row.decision === call.decision && row.source === source;
         resolve(ok ? null : `expected ${call.decision} (${source}), got ${verdict} (${row.source})`);
@@ -1449,18 +1450,9 @@ const LOCAL =
 /* ------------------------------------------------------------------ */
 //
 // Three states where the gateway does not see a call: no key (the on-ramp),
-// key but unreachable (an outage), and LOCAL policy mode. In every one of
-// them the two floors still run — hardline denies, destructive asks — and
-// the call is recorded to a local append-only ledger. Nothing leaves the
-// machine without a key. On the first governed call after a gap, or at
-// SessionStart with a key, the ledger is flushed once to the gateway in a
-// detached child (never on the hook's critical path) so the console shows
-// history from the first call, not from the connect click.
-//
-// Why: local never phoned home, so ACP could not tell whether an install
-// had zero calls or a thousand; and the no-key path allowed everything with
-// a warning and never ran a floor. The ledger is the instrument; the floors
-// are the minimum a hook must do when it cannot ask anyone.
+// key but unreachable (an outage), and LOCAL policy mode. Only calls from
+// the connected-mode path can queue for a later upload. Explicit LOCAL
+// policy calls stay in audit.jsonl, including after connection.
 
 const LEDGER = join(ACP_DIR, "ledger.jsonl");
 const LEDGER_MAX_BYTES = 5 * 1024 * 1024;
@@ -1515,8 +1507,21 @@ function ledgerRecord(input, d) {
   } catch { /* the ledger is best-effort — never block a call on it */ }
 }
 
+// Older hooks also queued local-policy history. Do not transmit those rows,
+// even on the first connection after upgrading. Keep their original bytes.
+function queuedRows(lines) {
+  const rows = [];
+  for (const [index, line] of lines.entries()) {
+    try {
+      const row = JSON.parse(line);
+      if (["no-key", "unreachable", "key-rejected"].includes(row?.mode)) rows.push({ index, row });
+    } catch { /* torn or unknown records are never sent */ }
+  }
+  return rows;
+}
+
 function ledgerCount() {
-  try { return readFileSync(LEDGER, "utf8").split("\n").filter(Boolean).length; } catch { return 0; }
+  try { return queuedRows(readFileSync(LEDGER, "utf8").split("\n")).length; } catch { return 0; }
 }
 
 /** Floors for a call the gateway cannot judge. Emits the decision and
@@ -1599,11 +1604,10 @@ async function flushLedger() {
   if (!lines.length) return;
   const backoffPath = join(ACP_DIR, "ledger.flush-backoff");
   try { if (Number(readFileSync(backoffPath, "utf8")) > Date.now()) return; } catch { /* no backoff */ }
-  const rows = [];
-  for (const l of lines) { try { rows.push(JSON.parse(l)); } catch { /* skip a torn line */ } }
+  const rows = queuedRows(lines);
   let sent = 0;
   for (let i = 0; i < rows.length; i += LEDGER_FLUSH_BATCH) {
-    const batch = rows.slice(i, i + LEDGER_FLUSH_BATCH);
+    const batch = rows.slice(i, i + LEDGER_FLUSH_BATCH).map(entry => entry.row);
     const controller = new AbortController();
     const timer = setTimeout(() => controller.abort(), 10_000);
     try {
@@ -1624,11 +1628,12 @@ async function flushLedger() {
     }
   }
   if (sent > 0) {
-    // Rows appended while flushing are kept: re-read and drop only what
-    // was accepted, from the front.
+    // Prune only acknowledged entries at their original positions. An older
+    // local row may precede or separate them. If rotated, prefer a retry.
     try {
       const now = readFileSync(LEDGER, "utf8").split("\n").filter(Boolean);
-      const rest = now.slice(sent);
+      const accepted = new Set(rows.slice(0, sent).map(entry => entry.index));
+      const rest = now.filter((line, index) => !accepted.has(index) || lines[index] !== line);
       writeFileSync(LEDGER, rest.length ? `${rest.join("\n")}\n` : "");
     } catch { /* best-effort */ }
     try { unlinkSync(backoffPath); } catch { /* absent is fine */ }
@@ -1827,7 +1832,8 @@ if (LOCAL && EARLY_HOOK_EVENT !== "UserPromptExpansion") {
 async function runLocal(input) {
   const audit = (obj) => {
     try {
-      appendFileSync(join(ACP_DIR, "audit.jsonl"), JSON.stringify(obj) + "\n");
+      mkdirSync(ACP_DIR, { recursive: true, mode: 0o700 });
+      appendFileSync(join(ACP_DIR, "audit.jsonl"), JSON.stringify(obj) + "\n", { mode: 0o600 });
     } catch { /* audit is best-effort — never block the call on it */ }
   };
   const ev = typeof input.hook_event_name === "string" ? input.hook_event_name : "PreToolUse";
@@ -1861,9 +1867,7 @@ async function runLocal(input) {
   const { decide } = ENGINE;
   const ctx = await readContext(input);
   const d = decide(input.tool_name, input.tool_input, policy, { ...(ctx || {}), harness: HARNESS, cwd: input.cwd });
-  // The ledger mirrors audit.jsonl for local-policy calls so a later connect
-  // uploads them too (mode tells the console which rules decided).
-  ledgerRecord(input, { decision: d.decision, source: d.source, reason: d.reason, classified: d.classified, mode: "local-policy" });
+  // Do not copy local-only activity to the background upload queue.
   audit({ ts: new Date().toISOString(), event: "pre", client: ACP_CLIENT, tool: input.tool_name,
           classified: d.classified, decision: d.decision, source: d.source, reason: d.reason,
           // Context guard ledger: what a whole-file read would have put in

@@ -24,7 +24,8 @@ const homes = [];
 const servers = [];
 after(() => {
   for (const s of servers) { s.closeAllConnections?.(); s.close(); }
-  for (const h of homes) rmSync(h, { recursive: true, force: true });
+  // A detached ledger flush can finish writing during teardown (ENOTEMPTY).
+  for (const h of homes) rmSync(h, { recursive: true, force: true, maxRetries: 4 });
 });
 
 function freshHome() {
