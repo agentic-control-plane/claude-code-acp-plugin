@@ -21,6 +21,7 @@ test("a rule reaches every -exec of a find, and nested command lines", () => {
     "find . -exec echo {} \\; -exec gcloud projects delete x \\;",
     "find . \\( -name a \\) -exec sh -c 'gcloud projects delete x' \\;",
     "echo \"$(gcloud projects delete x)\"",
+    "find . " + "-exec echo {} \\; ".repeat(500) + "-exec gcloud projects delete x \\;",
     "cat > a <<'EOF'\nx\nEOF\n# don't\ngcloud projects delete x",
     "cat > a <<'EOF'\nx\nEOF\nfind . -name a -exec gcloud projects delete x \\;",
     "bash -c 'echo \"$(gcloud projects delete x)\"'",
@@ -31,6 +32,11 @@ test("a rule reaches every -exec of a find, and nested command lines", () => {
 test("a rule on plain Bash is not applied to a hidden unit", () => {
   const policy = { default: "allow", rules: { Bash: "ask", "Bash.find": "allow" } };
   assert.equal(decide("Bash", { command: "find . -exec grep -l TODO {} +" }, policy, {}).decision, "allow");
+});
+
+test("a rule does not apply to a command in a comment", () => {
+  const policy = { default: "allow", rules: { "Bash.gcloud": "deny" } };
+  assert.equal(decide("Bash", { command: "ls  # old way; find . -exec gcloud projects delete x \\;" }, policy, {}).decision, "allow");
 });
 
 test("repeated wrapper words, substitutions and heredocs stay fast", () => {
@@ -44,6 +50,8 @@ test("repeated wrapper words, substitutions and heredocs stay fast", () => {
     "echo " + "`".repeat(60001),
     "cat <<'EOF' | bash\necho hi\nEOF\n".repeat(3000),
     "echo hi | bash; ".repeat(8000),
+    (`printf '${"w ".repeat(500)}%s' ${"v ".repeat(1100)}| bash; `).repeat(60),
+    "ls # a; b\n".repeat(20000),
     "printf '" + "%s".repeat(40000) + "'" + " x".repeat(40000) + " | bash",
     "printf '" + "y".repeat(50000) + "%s'" + " x".repeat(50000) + " | bash",
     'echo "' + '$("'.repeat(20000) + '")'.repeat(20000) + '"',

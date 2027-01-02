@@ -59,37 +59,63 @@ function extraPass(cmd, scan) {
 const DUP_REDIRECT_RE = /(?<!\d)\d*>&\d/g;
 const MAX_NESTED_TEXTS = 512;
 
+/** The text without its comments, as the shell reading sees them. */
+function dropComments(text) {
+  if (!text.includes("#")) return text;
+  let out = "";
+  let from = 0;
+  for (const [start, end, kind] of quoteSpans(text, true)) {
+    if (kind !== "#") continue;
+    out += text.slice(from, start);
+    from = end + 1;
+  }
+  return out + text.slice(from);
+}
+
 /** `cmd` without its heredoc bodies, so that text written to a file or fed to
  *  a script is not read and a quote in a body cannot pair with one after it,
  *  then each command line inside it that a shell will run. */
 function nestedTexts(cmd) {
   const out = new Set();
-  const visit = (text, depth) => {
-    if (depth > 3 || out.size >= MAX_NESTED_TEXTS) return;
-    const { bare, bodies } = splitHeredocs(text);
-    if (depth === 0 || bare !== text) out.add(bare);
+  // Nested text is part of the command, so it adds up to a few times its
+  // length; `printf` can print far more than it was given.
+  const budget = 3 * String(cmd).length + 50_000;
+  let size = 0;
+  const add = (t) => { out.add(t); size += t.length; };
+  const seen = new Set();
+  const visit = (text, depth, scanned = false) => {
+    const { bare: raw, bodies, sql } = splitHeredocs(text);
+    const bare = dropComments(raw);
+    if (!scanned || bare !== text) add(bare);
+    for (const t of sql) add(t);
+    if (depth > 3) return;
     for (const t of [...bodies, ...substitutions(bare), ...literalsToShell(bare)]) {
-      if (out.size >= MAX_NESTED_TEXTS) return;
-      if (out.has(t)) continue;
-      out.add(t);
+      if (out.size >= MAX_NESTED_TEXTS || size > budget) return;
+      if (seen.has(t)) continue;
+      seen.add(t);
       visit(t, depth + 1);
     }
     // The scans read a `-c` string themselves; look only for what is in it.
     for (const seg of splitSegments(bare)) {
       const { bin, args } = parseCommand(seg);
-      for (const t of innerCommands(bin, args)) visit(t, depth + 1);
+      for (const t of innerCommands(bin, args)) {
+        if (out.size >= MAX_NESTED_TEXTS || size > budget) return;
+        visit(t, depth + 1, true);
+      }
     }
   };
   visit(String(cmd), 0);
   return out;
 }
 
-/** The text without any heredoc body, and the bodies a shell runs. */
+/** The text without any heredoc body, the bodies a shell runs, and those a
+ *  SQL client runs. */
 function splitHeredocs(text) {
-  if (!text.includes("<<")) return { bare: text, bodies: [] };
+  if (!text.includes("<<")) return { bare: text, bodies: [], sql: [] };
   const lines = text.split("\n");
   const bare = [];
   const bodies = [];
+  const sql = [];
   for (let i = 0; i < lines.length; i++) {
     bare.push(lines[i]);
     const m = lines[i].includes("<<<") ? lines[i].replace(/<<</g, "\0\0\0").match(HEREDOC_RE) : lines[i].match(HEREDOC_RE);
@@ -106,11 +132,11 @@ function splitHeredocs(text) {
     const reader = direct ? bin : heredocPipedTo(opening, m);
     if (isShellBin(reader)) bodies.push(body);
     // As `psql <<'ACP_SQL'`, which the SQL check already reads.
-    else if (reader) bodies.push(`${reader} <<'ACP_SQL'\n${body}\nACP_SQL`);
+    else if (reader) sql.push(`${reader} <<'ACP_SQL'\n${body}\nACP_SQL`);
     if (end < lines.length) bare.push(lines[end]);   // keep the terminator, or what follows reads as body
     i = end;
   }
-  return { bare: bare.join("\n"), bodies };
+  return { bare: bare.join("\n"), bodies, sql };
 }
 
 /** What `$(…)` runs inside double quotes, and what backticks run anywhere
@@ -188,7 +214,8 @@ function literalsToShell(text) {
     while (j >= 0 && segs[j].op === "|" && parse(segs[j].seg).bin === "tee") j--;
     if (j < 0 || segs[j].op !== "|") continue;
     const p = parse(segs[j].seg);
-    const words = p.args.filter((a) => !/^-[a-zA-Z]+$/.test(a));
+    const words = p.args.slice();
+    while (/^(?:-[neE]+|--)$/.test(words[0] ?? "")) words.shift();   // echo's own options
     if (p.bin === "echo") out.push(words.join(" ").replace(/\\n/g, "\n"));
     if (p.bin === "printf" && words.length) out.push(printfText(words).replace(/\\n/g, "\n"));
   }
@@ -209,7 +236,7 @@ function runsStdin(args) {
   for (let i = 0; i < args.length; i++) {
     const a = args[i];
     if (/^\d*[<>]/.test(a)) { if (/^\d*[<>]+$/.test(a)) i++; continue; }
-    if (/^-[a-z]*[cn][a-z]*$/i.test(a)) return false;
+    if (/^-[a-zA-Z]*[cn][a-zA-Z]*$/.test(a)) return false;
     if (/^-[a-zA-Z]*s[a-zA-Z]*$/.test(a)) { fromStdin = true; continue; }
     if (/^[-+][a-zA-Z]*[oO]$/.test(a) || a === "--rcfile" || a === "--init-file") { i++; continue; }
     if (!/^[-+]/.test(a)) return fromStdin || a === "/dev/stdin";
@@ -217,12 +244,12 @@ function runsStdin(args) {
   return true;
 }
 
-const MAX_PRINTF_TEXT = 1_000_000;
+const MAX_PRINTF_TEXT = 20_000;   // stop repeating the format past this
 
 /** What `printf FORMAT VALUE…` prints, for `%s` and `%b`: the format is used
  *  again until the values run out. */
 function printfText([format, ...values]) {
-  const parts = format.split(/%[sb]/);
+  const parts = format.split(/%-?\d*[sb]/);
   let out = "";
   let next = 0;
   do {
@@ -248,10 +275,10 @@ const WORD_BREAK_RE = /[ \t\n;|&(<>`]/;
  *  `${…}`, `$[…]`, `((…))` and `$((…))`, and everywhere after a double-quoted
  *  string that ends inside a `$(…)` or a backtick. One pass, linear: once a
  *  kind of quote fails to close, no later one of that kind can. */
-function quoteSpans(text) {
+function quoteSpans(text, commentsToo = false) {
   const s = String(text);
   const spans = [];
-  if (!s.includes("'") && !s.includes('"')) return spans;
+  if (!commentsToo && !s.includes("'") && !s.includes('"')) return spans;
   const open = [];       // what is open: "(" subshell, "$(" substitution, "x" no comments
   let noComment = 0;     // how many "x" are in `open`
   let unsure = false;
@@ -1268,19 +1295,22 @@ const SHELL_AFTER_PIPE_WINDOW = 512;
  *  characters of `sudo` / `env` words or path is not seen. */
 function pipesToShell(masked) {
   let start = 0;
+  let inComment = false;
   for (const m of masked.matchAll(/[|;&\n]/g)) {
+    inComment ||= /(?:^|\s)#/.test(masked.slice(start, m.index));
     if (m[0] === "|" && DOWNLOADER_RE.test(masked.slice(start, m.index))) {
       let word = m.index + 1;
       if (masked[word] === "&") word++;   // `|&` pipes stderr too
       while (word < masked.length && /\s/.test(masked[word])) word++;
       const next = masked.slice(word, word + SHELL_AFTER_PIPE_WINDOW);
-      if (SHELL_AFTER_PIPE_RE.test(next)) return true;
+      if (masked[m.index + 1] !== "&" && SHELL_AFTER_PIPE_RE.test(next)) return true;
       // Behind `sudo -u root`, `env A=1`, `timeout 60`, `(`: the parser skips them.
       // Behind `xargs` the download is arguments, not the script.
       const piped = stripShellComments(next.replace(/^[\s({]+/, "").split(/[|;&\n)]/, 1)[0]);
       const reader = parseCommand(piped);
-      if (!/\bxargs\b/.test(piped) && isShellBin(reader.bin) && runsStdin(reader.args)) return true;
+      if (!inComment && !/\bxargs\b/.test(piped) && isShellBin(reader.bin) && runsStdin(reader.args)) return true;
     }
+    if (m[0] === "\n") inComment = false;
     start = m.index + 1;
   }
   return false;
