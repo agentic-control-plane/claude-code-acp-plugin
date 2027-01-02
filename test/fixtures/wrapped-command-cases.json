@@ -2,7 +2,7 @@
   "pairs": [
     { "wrapped": "find . -exec rm -rf ~ \\;", "direct": "rm -rf ~" },
     { "wrapped": "find / -name x -exec rm -rf / \\;", "direct": "rm -rf /" },
-    { "wrapped": "find . -type d -execdir rm -rf ~ +", "direct": "rm -rf ~" },
+    { "wrapped": "find . -type d -execdir rm -rf ~ {} +", "direct": "rm -rf ~" },
     { "wrapped": "sh -c \"psql mydb -c 'DROP TABLE users'\"", "direct": "psql mydb -c 'DROP TABLE users'" },
     { "wrapped": "bash -c \"bash -c 'git push --force origin main'\"", "direct": "git push --force origin main" },
     { "wrapped": "chmod -R 777 /; echo 'done'", "direct": "chmod -R 777 /" },

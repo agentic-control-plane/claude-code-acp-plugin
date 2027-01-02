@@ -71,11 +71,11 @@ test("a heredoc that no shell reads stays data", () => {
 });
 
 test("the extra look stays fast on a long line", () => {
-  const command = "echo it\\'s; " + "find . -exec echo {} \\; ".repeat(8000) + "; echo 'x'";
+  const command = "echo it\\'s; " + "find . -exec echo {} \\; ".repeat(8000) + "; gcloud projects delete x; echo 'x'";
   let best = Infinity;
   for (let i = 0; i < 3; i++) {
     const t = performance.now();
-    verdict(command, { "Bash.gcloud": "deny" });
+    assert.equal(verdict(command, { "Bash.gcloud": "deny" }).decision, "deny");
     best = Math.min(best, performance.now() - t);
   }
   assert.ok(best < 1500, `${best.toFixed(0)} ms`);

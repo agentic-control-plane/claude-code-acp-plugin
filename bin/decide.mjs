@@ -190,11 +190,7 @@ function literalsToShell(text) {
     const p = parse(segs[j].seg);
     const words = p.args.filter((a) => !/^-[a-zA-Z]+$/.test(a));
     if (p.bin === "echo") out.push(words.join(" ").replace(/\\n/g, "\n"));
-    if (p.bin === "printf" && words.length) {
-      const [format, ...values] = words;
-      const first = format.replace(/%[sb]/g, () => values.shift() ?? "");
-      out.push([first, ...values].join("\n").replace(/\\n/g, "\n"));
-    }
+    if (p.bin === "printf" && words.length) out.push(printfText(words).replace(/\\n/g, "\n"));
   }
   return out.filter((t) => t.trim());
 }
@@ -206,17 +202,34 @@ function runsItsInput(bin, args) {
 }
 
 /** Does a shell with these arguments run its standard input? Not with `-c`,
- *  and not when a script file is named, unless `-s` says so. */
+ *  not with `-n`, which only checks syntax, and not when a script file is
+ *  named, unless `-s` says so. */
 function runsStdin(args) {
+  let fromStdin = false;
   for (let i = 0; i < args.length; i++) {
     const a = args[i];
     if (/^\d*[<>]/.test(a)) { if (/^\d*[<>]+$/.test(a)) i++; continue; }
-    if (a === "/dev/stdin" || /^-[a-zA-Z]*s[a-zA-Z]*$/.test(a)) return true;
-    if (/^-[a-z]*[cn][a-z]*$/i.test(a)) return false;   // -n only checks syntax
-    if (/^[-+][oO]$/.test(a) || a === "--rcfile" || a === "--init-file") { i++; continue; }
-    if (!/^[-+]/.test(a)) return false;
+    if (/^-[a-z]*[cn][a-z]*$/i.test(a)) return false;
+    if (/^-[a-zA-Z]*s[a-zA-Z]*$/.test(a)) { fromStdin = true; continue; }
+    if (/^[-+][a-zA-Z]*[oO]$/.test(a) || a === "--rcfile" || a === "--init-file") { i++; continue; }
+    if (!/^[-+]/.test(a)) return fromStdin || a === "/dev/stdin";
   }
   return true;
+}
+
+const MAX_PRINTF_TEXT = 1_000_000;
+
+/** What `printf FORMAT VALUE…` prints, for `%s` and `%b`: the format is used
+ *  again until the values run out. */
+function printfText([format, ...values]) {
+  const parts = format.split(/%[sb]/);
+  let out = "";
+  let next = 0;
+  do {
+    out += parts[0];
+    for (let i = 1; i < parts.length; i++) out += (values[next++] ?? "") + parts[i];
+  } while (parts.length > 1 && next < values.length && out.length < MAX_PRINTF_TEXT);
+  return out;
 }
 
 // Characters after which a `#` starts a comment: blanks and shell operators.
@@ -1264,7 +1277,9 @@ function pipesToShell(masked) {
       if (SHELL_AFTER_PIPE_RE.test(next)) return true;
       // Behind `sudo -u root`, `env A=1`, `timeout 60`, `(`: the parser skips them.
       // Behind `xargs` the download is arguments, not the script.
-      if (!/\bxargs\b/.test(next) && isShellBin(parseCommand(next.replace(/^[\s({]+/, "").split(/[|;&\n)]/, 1)[0]).bin)) return true;
+      const piped = stripShellComments(next.replace(/^[\s({]+/, "").split(/[|;&\n)]/, 1)[0]);
+      const reader = parseCommand(piped);
+      if (!/\bxargs\b/.test(piped) && isShellBin(reader.bin) && runsStdin(reader.args)) return true;
     }
     start = m.index + 1;
   }

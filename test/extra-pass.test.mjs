@@ -44,6 +44,8 @@ test("repeated wrapper words, substitutions and heredocs stay fast", () => {
     "echo " + "`".repeat(60001),
     "cat <<'EOF' | bash\necho hi\nEOF\n".repeat(3000),
     "echo hi | bash; ".repeat(8000),
+    "printf '" + "%s".repeat(40000) + "'" + " x".repeat(40000) + " | bash",
+    "printf '" + "y".repeat(50000) + "%s'" + " x".repeat(50000) + " | bash",
     'echo "' + '$("'.repeat(20000) + '")'.repeat(20000) + '"',
     "echo " + "'`".repeat(50000),
     Array.from({ length: 5000 }, (_, i) => `echo "$(date +${i})"`).join("; "),
