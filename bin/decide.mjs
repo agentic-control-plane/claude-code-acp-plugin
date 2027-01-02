@@ -131,7 +131,7 @@ function splitHeredocs(text) {
     // `cat <<EOF |` carries on after the terminator.
     const opening = /\|\s*$/.test(lines[i]) ? `${lines[i]} ${lines[end + 1] ?? ""}` : lines[i];
     const body = lines.slice(i + 1, end).join("\n");
-    const reader = direct ? bin : heredocPipedTo(opening, m);
+    const reader = direct ? bin : TEXT_FILTERS.has(bin) ? heredocPipedTo(opening, m) : "";
     if (isShellBin(reader)) bodies.push(body);
     // As `psql <<'ACP_SQL'`, which the SQL check already reads.
     else if (reader) sql.push(`${reader} <<'ACP_SQL'\n${body}\nACP_SQL`);
@@ -1130,7 +1130,8 @@ const INTERPRETER_BINS = new Set(["sh", "bash", "zsh", "dash", "ksh", "psql", "p
   "sqlite3", "sqlite", "duckdb", "clickhouse-client", "sqlcmd", "python", "python3", "node", "perl", "ruby", "php", "osascript"]);
 const HEREDOC_RE = /<<(?!<)-?\s*(?:"([A-Za-z_][\w-]*)"|'([A-Za-z_][\w-]*)'|\\?([A-Za-z_][\w-]*))/;
 
-const SCRIPT_BIN_RE = /^(?:python[\d.]*|node|ruby|php|osascript)$/;
+// Programs that hand their input on as text. Any other one prints its own.
+const TEXT_FILTERS = new Set(["", "cat", "tee", "sed", "awk", "grep", "egrep", "fgrep", "tr", "cut", "head", "tail", "sort", "uniq", "envsubst", "iconv", "dos2unix", "pv", "sponge"]);
 
 /** The shell or SQL client a heredoc is piped to on its opening line
  *  (`cat <<'EOF' | bash`, `… 2>&1 | tee f | (sudo sh)`), or "". A shell with
@@ -1142,7 +1143,7 @@ function heredocPipedTo(line, m) {
     const { bin, args } = parseCommand(segs[i].seg.replace(/^[\s({]+/, "").split(/[)}]/, 1)[0]);
     if (Object.hasOwn(SQL_CLIENTS, bin) || (isShellBin(bin) && runsStdin(args))) return bin;
     if ((bin === "source" || bin === ".") && args[0] === "/dev/stdin") return "sh";
-    if (SCRIPT_BIN_RE.test(bin)) return "";   // it reads the text and prints its own
+    if (!TEXT_FILTERS.has(bin)) return "";
   }
   return "";
 }
