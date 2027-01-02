@@ -490,6 +490,22 @@ function splitSegments(cmd) {
  *  (`sudo -u root …`, `timeout 5 …`, `nice -n 10 …`) — and return
  *  { bin, args } where bin is the canonical binary (basename, no path). */
 function parseCommand(cmd) {
+  if (typeof cmd !== "string" || cmd.length > 200) return parseWords(cmd);
+  const cache = parsed[(widePass ? 2 : 0) + (shellReading ? 1 : 0)];
+  let hit = cache.get(cmd);
+  if (!hit) {
+    if (cache.size >= 5000) cache.clear();
+    hit = parseWords(cmd);
+    Object.freeze(hit.args);   // shared by every caller
+    cache.set(cmd, hit);
+  }
+  return hit;
+}
+
+// One cache per reading and pass: the same text can parse differently.
+const parsed = [new Map(), new Map(), new Map(), new Map()];
+
+function parseWords(cmd) {
   const toks = shellTokens(cmd);
   let i = 0;
   let hops = 0;
@@ -1314,7 +1330,10 @@ function pipesToShell(masked) {
       // Behind `sudo -u root`, `env A=1`, `timeout 60`, `(`: the parser skips them.
       // Behind `xargs` the download is arguments, not the script.
       const piped = stripShellComments(next.replace(/^[\s({]+/, "").split(/[|;&\n)]/, 1)[0]);
-      const reader = parseCommand(piped);
+      let reader = parseCommand(piped);
+      // The mask leaves `""` for a quoted name with a space: still a word.
+      const named = parseCommand(piped.replace(/""|''/g, "quoted"));
+      if (named.bin === reader.bin) reader = named;
       if (!inComment && !/\bxargs\b/.test(piped) && isShellBin(reader.bin) && runsStdin(reader.args)) return true;
     }
     if (m[0] === "\n") inComment = false;
