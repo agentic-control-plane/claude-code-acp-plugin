@@ -1393,11 +1393,14 @@ function destructiveScan(cmd, context) {
   const texts = [cmd];
   const nested = [];
   const perFile = new Set();   // run once per file `find` matched
-  for (const seg of readings.flatMap(splitSegments)) {
-    const { bin, args } = parseCommand(seg);
-    const inner = innerShellCommand(bin, args);
-    if (inner) texts.push(inner);
-    collectNested(bin, args, 0, nested, perFile);
+  for (const text of readings) {
+    for (const seg of splitSegments(text)) {
+      const { bin, args } = parseCommand(seg);
+      const inner = innerShellCommand(bin, args);
+      if (inner) texts.push(inner);
+      // Only where data heredocs are gone: text in a file is not run.
+      if (text === joined) collectNested(bin, args, 0, nested, perFile);
+    }
   }
   for (const t of new Set([...texts, ...nested].flatMap((x) => [x, joinContinuations(stripDataHeredocs(x))]))) {
     const stripped = stripDataHeredocs(t);

@@ -37,6 +37,11 @@ test("a hidden allow rule does not loosen an ask or deny default", () => {
   }
 });
 
+test("a hidden allow rule does not loosen a deny on the visible command", () => {
+  const r = verdict("find . -name a -exec gcloud projects delete x \\;", { "Bash.find": "deny", "Bash.gcloud": "allow" });
+  assert.equal(r.decision, "deny");
+});
+
 test("a command that is only quoted or only data does not match a rule", () => {
   const rules = { "Bash.gcloud": "deny" };
   for (const command of [
