@@ -751,8 +751,14 @@ function isShellBin(bin) {
 }
 
 /** If this command hands a string to another interpreter (`bash -c '…'`,
- *  `eval …`), return that inner command line; else undefined. */
+ *  `eval …`), return that inner command line; else undefined. The extra pass
+ *  reads it without its comments. */
 function innerShellCommand(bin, args) {
+  const inner = readInnerShellCommand(bin, args);
+  return widePass && inner ? dropComments(inner) : inner;
+}
+
+function readInnerShellCommand(bin, args) {
   if (isShellBin(bin)) {
     for (let i = 0; i < args.length; i++) {
       if (/^-[a-z]*c[a-z]*$/i.test(args[i])) return widePass ? args.slice(i + 1).find((a) => !a.startsWith("-")) : args[i + 1];
@@ -916,7 +922,8 @@ function hardlineScan(cmd) {
   // never closes there, and the body's lines would be read as commands.
   const nested = [];
   for (const text of shellReading ? [joined] : joined === cmd ? [cmd] : [cmd, joined]) {
-    const tokenFloor = tokenFloorScan(text, 0, nested);
+    // Collected only where data heredocs are gone: text in a file is not run.
+    const tokenFloor = tokenFloorScan(text, 0, text === joined ? nested : []);
     if (tokenFloor) return tokenFloor;
     const hit = regexFloor(text);
     if (hit) return hit;
@@ -1109,7 +1116,7 @@ const HEREDOC_RE = /<<(?!<)-?\s*(?:"([A-Za-z_][\w-]*)"|'([A-Za-z_][\w-]*)'|\\?([
  *  (`cat <<'EOF' | bash`, `… 2>&1 | tee f | (sudo sh)`), or "". A shell with
  *  `-c` takes its commands from the argument, so its input is data. */
 function heredocPipedTo(line, m) {
-  const rest = line.slice(m.index + m[0].length).replace(DUP_REDIRECT_RE, " ").replace(/\|\|/g, ";");
+  const rest = dropComments(line.slice(m.index + m[0].length)).replace(DUP_REDIRECT_RE, " ").replace(/\|\|/g, ";");
   const segs = splitSegmentsWithOps(`cat ${rest}`);
   for (let i = 1; i < segs.length && segs[i - 1].op === "|"; i++) {
     const { bin, args } = parseCommand(segs[i].seg.replace(/^[\s({]+/, "").split(/[)}]/, 1)[0]);
