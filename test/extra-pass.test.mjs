@@ -50,6 +50,8 @@ test("repeated wrapper words, substitutions and heredocs stay fast", () => {
     "echo " + "`".repeat(60001),
     "cat <<'EOF' | bash\necho hi\nEOF\n".repeat(3000),
     "echo hi | bash; ".repeat(8000),
+    "echo '<<A' ".repeat(18000),
+    "(".repeat(60000) + " <<A ".repeat(20000),
     (`printf '${"w ".repeat(500)}%s' ${"v ".repeat(1100)}| bash; `).repeat(60),
     "ls # a; b\n".repeat(20000),
     "printf '" + "%s".repeat(40000) + "'" + " x".repeat(40000) + " | bash",

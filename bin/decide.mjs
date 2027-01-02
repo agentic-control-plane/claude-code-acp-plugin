@@ -98,7 +98,7 @@ function nestedTexts(cmd) {
     // The scans read a `-c` string themselves; look only for what is in it.
     for (const seg of splitSegments(bare)) {
       const { bin, args } = parseCommand(seg);
-      for (const t of innerCommands(bin, args)) {
+      for (const t of innerCommands(bin, args, readInnerShellCommand)) {
         if (out.size >= MAX_NESTED_TEXTS || size > budget) return;
         visit(t, depth + 1, true);
       }
@@ -106,6 +106,59 @@ function nestedTexts(cmd) {
   };
   visit(String(cmd), 0);
   return out;
+}
+
+/** Where a left-to-right read of a command stands: `at(text)` reads on, and
+ *  `literal()` says whether the next character is quoted text or a comment,
+ *  where `<<` opens nothing. Inside `"$(…)"` it is code again. */
+function quoteTracker() {
+  const open = [];      // '"', "`", "(" for `$(` and a plain parenthesis
+  let single = "";      // "'" in '…', "$" in $'…'
+  let comment = false;
+  let prev = "\n";
+  return {
+    literal: () => Boolean(single) || comment || open.at(-1) === '"',
+    at(text) {
+      for (let i = 0; i < text.length; i++) {
+        const ch = text[i];
+        const before = prev;
+        prev = ch;
+        if (comment) { if (ch === "\n") comment = false; continue; }
+        if (single) {
+          if (single === "$" && ch === "\\") i++;
+          else if (ch === "'") single = "";
+          continue;
+        }
+        const top = open.at(-1);
+        if (ch === "\\") { i++; prev = "\\"; }
+        else if (ch === '"' || ch === "`") { if (top === ch) open.pop(); else open.push(ch); }
+        else if (ch === "(" && (top !== '"' || before === "$")) open.push(ch);
+        else if (top === '"') continue;
+        else if (ch === ")") { if (top === "(") open.pop(); }
+        else if (ch === "'") single = before === "$" ? "$" : "'";
+        else if (ch === "#" && /[\s;|&(]/.test(before)) comment = true;
+      }
+    },
+  };
+}
+
+const HEREDOC_RE_SOURCE = String.raw`<<(?!<)-?\s*(?:"([A-Za-z_][\w-]*)"|'([A-Za-z_][\w-]*)'|\\?([A-Za-z_][\w-]*))`;
+const HEREDOC_ALL_RE = new RegExp(HEREDOC_RE_SOURCE, "g");
+
+/** The first `<<WORD` of a line that is not quoted or in a comment. Reads the
+ *  whole line into `quotes`. */
+function heredocOpener(line, quotes) {
+  let from = 0;
+  let found = null;
+  if (line.includes("<<")) {
+    for (const m of line.replace(/<<</g, "\0\0\0").matchAll(HEREDOC_ALL_RE)) {
+      quotes.at(line.slice(from, m.index));
+      from = m.index;
+      if (!quotes.literal()) { found = m; break; }
+    }
+  }
+  quotes.at(`${line.slice(from)}\n`);
+  return found;
 }
 
 /** The text without any heredoc body, the bodies a shell runs, and those a
@@ -116,9 +169,10 @@ function splitHeredocs(text) {
   const bare = [];
   const bodies = [];
   const sql = [];
+  const quotes = quoteTracker();
   for (let i = 0; i < lines.length; i++) {
     bare.push(lines[i]);
-    const m = lines[i].includes("<<<") ? lines[i].replace(/<<</g, "\0\0\0").match(HEREDOC_RE) : lines[i].match(HEREDOC_RE);
+    const m = heredocOpener(lines[i], quotes);
     if (!m) continue;
     const delim = m[1] ?? m[2] ?? m[3];
     let end = i + 1;
@@ -770,10 +824,10 @@ function isShellBin(bin) {
 
 /** If this command hands a string to another interpreter (`bash -c '…'`,
  *  `eval …`), return that inner command line; else undefined. The extra pass
- *  reads it without its comments. */
+ *  reads it without comments and heredoc bodies; nestedTexts looks in those. */
 function innerShellCommand(bin, args) {
   const inner = readInnerShellCommand(bin, args);
-  return widePass && inner ? dropComments(inner) : inner;
+  return widePass && inner ? dropComments(splitHeredocs(inner).bare) : inner;
 }
 
 function readInnerShellCommand(bin, args) {
@@ -853,8 +907,8 @@ function findExecCommands(bin, args) {
 
 /** Every command line this command hands on to be run: the string of a
  *  shell `-c` / `eval`, and what `find -exec` runs. */
-function innerCommands(bin, args) {
-  const inner = innerShellCommand(bin, args);
+function innerCommands(bin, args, read = innerShellCommand) {
+  const inner = read(bin, args);
   // Only in the extra pass: the first look also reads text that is not run.
   const execs = widePass ? findExecCommands(bin, args) : [];
   return inner ? [inner, ...execs] : execs;
@@ -1128,7 +1182,7 @@ const VALID = new Set(["allow", "ask", "deny"]);
 
 const INTERPRETER_BINS = new Set(["sh", "bash", "zsh", "dash", "ksh", "psql", "pgcli", "mysql", "mariadb", "mycli",
   "sqlite3", "sqlite", "duckdb", "clickhouse-client", "sqlcmd", "python", "python3", "node", "perl", "ruby", "php", "osascript"]);
-const HEREDOC_RE = /<<(?!<)-?\s*(?:"([A-Za-z_][\w-]*)"|'([A-Za-z_][\w-]*)'|\\?([A-Za-z_][\w-]*))/;
+const HEREDOC_RE = new RegExp(HEREDOC_RE_SOURCE);
 
 // Programs that hand their input on as text. Any other one prints its own.
 const TEXT_FILTERS = new Set(["", "cat", "tee", "sed", "awk", "grep", "egrep", "fgrep", "tr", "cut", "head", "tail", "sort", "uniq", "envsubst", "iconv", "dos2unix", "pv", "sponge"]);
