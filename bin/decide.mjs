@@ -122,7 +122,9 @@ function splitHeredocs(text) {
     if (!m) continue;
     const delim = m[1] ?? m[2] ?? m[3];
     let end = i + 1;
-    while (end < lines.length && lines[end].trim() !== delim) end++;
+    // Only the word alone ends it: an indented one is text, but `<<-` drops tabs.
+    const tabs = lines[i][m.index + 2] === "-" ? /^\t+|\r$/g : /\r$/;
+    while (end < lines.length && lines[end].replace(tabs, "") !== delim) end++;
     // `cd x && bash <<EOF`: the reader is the last command before `<<`.
     const { bin, args } = parseCommand(splitSegments(lines[i].slice(0, m.index)).at(-1) ?? "");
     const direct = isShellBin(bin) && runsStdin(args);
@@ -1128,6 +1130,8 @@ const INTERPRETER_BINS = new Set(["sh", "bash", "zsh", "dash", "ksh", "psql", "p
   "sqlite3", "sqlite", "duckdb", "clickhouse-client", "sqlcmd", "python", "python3", "node", "perl", "ruby", "php", "osascript"]);
 const HEREDOC_RE = /<<(?!<)-?\s*(?:"([A-Za-z_][\w-]*)"|'([A-Za-z_][\w-]*)'|\\?([A-Za-z_][\w-]*))/;
 
+const SCRIPT_BIN_RE = /^(?:python[\d.]*|node|ruby|php|osascript)$/;
+
 /** The shell or SQL client a heredoc is piped to on its opening line
  *  (`cat <<'EOF' | bash`, `… 2>&1 | tee f | (sudo sh)`), or "". A shell with
  *  `-c` takes its commands from the argument, so its input is data. */
@@ -1138,6 +1142,7 @@ function heredocPipedTo(line, m) {
     const { bin, args } = parseCommand(segs[i].seg.replace(/^[\s({]+/, "").split(/[)}]/, 1)[0]);
     if (Object.hasOwn(SQL_CLIENTS, bin) || (isShellBin(bin) && runsStdin(args))) return bin;
     if ((bin === "source" || bin === ".") && args[0] === "/dev/stdin") return "sh";
+    if (SCRIPT_BIN_RE.test(bin)) return "";   // it reads the text and prints its own
   }
   return "";
 }
@@ -1332,7 +1337,7 @@ function pipesToShell(masked) {
       const piped = stripShellComments(next.replace(/^[\s({]+/, "").split(/[|;&\n)]/, 1)[0]);
       let reader = parseCommand(piped);
       // The mask leaves `""` for a quoted name with a space: still a word.
-      const named = parseCommand(piped.replace(/""|''/g, "quoted"));
+      const named = parseCommand(piped.replace(/(?:""|'')(?![-+])/g, "quoted"));
       if (named.bin === reader.bin) reader = named;
       if (!inComment && !/\bxargs\b/.test(piped) && isShellBin(reader.bin) && runsStdin(reader.args)) return true;
     }
