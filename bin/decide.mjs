@@ -32,6 +32,122 @@ function underBothReadings(cmd, scan) {
   try { return scan(cmd); } catch { return first; } finally { shellReading = false; }
 }
 
+// ── The extra pass ────────────────────────────────────────────────────
+// A floor that found nothing looks again, more widely: wrappers by path or
+// with long flags, and each command line that is nested in the text (a
+// heredoc body a shell runs, `$(…)` inside double quotes, a literal piped to
+// a shell), on its own. The first look is never changed, so this pass can
+// only add a hold.
+let widePass = false;   // set only while withExtraPass runs it
+
+function withExtraPass(cmd, scan) {
+  return underBothReadings(cmd, scan) || extraPass(cmd, scan);
+}
+
+function extraPass(cmd, scan) {
+  widePass = true;
+  try {
+    for (const text of new Set(nestedTexts(cmd))) {
+      const hit = underBothReadings(text.replace(/\d*>&\d/g, " "), scan);
+      if (hit) return hit;
+    }
+  } catch { /* an addition: if it throws, the first result stands */ } finally { widePass = false; }
+  return null;
+}
+
+const MAX_NESTED_TEXTS = 64;
+
+/** `cmd` without its heredoc bodies, so that text written to a file or fed to
+ *  a script is not read and a quote in a body cannot pair with one after it,
+ *  then each command line inside it that a shell will run. */
+function nestedTexts(cmd) {
+  const out = [];
+  const visit = (text, depth) => {
+    if (depth > 3 || out.length >= MAX_NESTED_TEXTS) return;
+    const { bare, bodies } = splitHeredocs(text);
+    if (depth === 0 || bare !== text) out.push(bare);
+    for (const t of [...bodies, ...substitutions(bare), ...literalsToShell(bare)]) {
+      if (out.length >= MAX_NESTED_TEXTS) return;
+      out.push(t);
+      visit(t, depth + 1);
+    }
+  };
+  visit(String(cmd), 0);
+  return out;
+}
+
+/** The text without any heredoc body, and the bodies a shell runs. */
+function splitHeredocs(text) {
+  if (!text.includes("<<")) return { bare: text, bodies: [] };
+  const lines = text.split("\n");
+  const bare = [];
+  const bodies = [];
+  for (let i = 0; i < lines.length; i++) {
+    bare.push(lines[i]);
+    const m = lines[i].match(HEREDOC_RE);
+    if (!m) continue;
+    const delim = m[1] ?? m[2] ?? m[3];
+    let end = i + 1;
+    while (end < lines.length && lines[end].trim() !== delim) end++;
+    const { bin, args } = parseCommand(lines[i].slice(0, m.index));
+    const direct = isShellBin(bin) && !hasDashC(args);
+    // `cat <<EOF |` carries on after the terminator.
+    const opening = /\|\s*$/.test(lines[i]) ? `${lines[i]} ${lines[end + 1] ?? ""}` : lines[i];
+    const body = lines.slice(i + 1, end).join("\n");
+    const reader = direct ? bin : heredocPipedTo(opening, m);
+    if (isShellBin(reader)) bodies.push(body);
+    // As `psql <<'ACP_SQL'`, which the SQL check already reads.
+    else if (reader) bodies.push(`${reader} <<'ACP_SQL'\n${body}\nACP_SQL`);
+    i = end;
+  }
+  return { bare: bare.join("\n"), bodies };
+}
+
+/** What `$(…)` and backticks run where the segment splitter does not look:
+ *  both inside double quotes, and backticks outside quotes. */
+function substitutions(text) {
+  if (!text.includes("`") && !text.includes("$(")) return [];
+  const out = [];
+  const ticks = (t) => { for (const m of t.matchAll(/(?<!\\)`((?:[^`\\]|\\[\s\S])*)`/g)) out.push(m[1]); };
+  let from = 0;
+  for (const [start, end, kind] of quoteSpans(text)) {
+    if (kind !== "\\") { ticks(text.slice(from, start)); from = end + 1; }
+    if (kind !== '"') continue;
+    const inner = text.slice(start + 1, end);
+    ticks(inner);
+    for (let i = inner.indexOf("$("); i >= 0; i = inner.indexOf("$(", i + 2)) {
+      if (inner[i - 1] === "\\" || inner[i + 2] === "(") continue;
+      let depth = 1;
+      let j = i + 2;
+      for (; j < inner.length && depth; j++) depth += inner[j] === "(" ? 1 : inner[j] === ")" ? -1 : 0;
+      out.push(inner.slice(i + 2, depth ? j : j - 1));
+      if (depth) break;   // never closes: the rest is read once
+      i = j - 2;
+    }
+  }
+  ticks(text.slice(from));
+  return out.filter((t) => t.trim());
+}
+
+/** `echo '…' | bash` and `bash <<< '…'`: the literal is a command line. */
+function literalsToShell(text) {
+  const out = [];
+  const segs = splitSegmentsWithOps(text.replace(/\|\|/g, ";"));
+  for (let i = 0; i < segs.length; i++) {
+    const { bin, args } = parseCommand(segs[i].seg);
+    if (!isShellBin(bin) || hasDashC(args)) continue;
+    const here = args.findIndex((a) => a.startsWith("<<<"));
+    if (here >= 0) out.push(args[here].slice(3) || args[here + 1] || "");
+    if (i && segs[i - 1].op === "|") {
+      const p = parseCommand(segs[i - 1].seg);
+      if (p.bin === "echo" || p.bin === "printf") out.push(p.args.filter((a) => !/^-[a-zA-Z]+$/.test(a)).join(" ").replace(/\\n/g, "\n"));
+    }
+  }
+  return out.filter((t) => t.trim());
+}
+
+const hasDashC = (args) => args.some((a) => /^-[a-z]*c[a-z]*$/i.test(a));
+
 // Characters after which a `#` starts a comment: blanks and shell operators.
 // `)` is judged separately, by what opened it.
 const WORD_BREAK_RE = /[ \t\n;|&(<>`]/;
@@ -233,6 +349,9 @@ const WRAPPERS = new Map([
   ["builtin", { valueFlags: new Set(), operands: 0 }],
 ]);
 
+// Long spellings of wrapper flags whose value is the next word.
+const LONG_VALUE_FLAGS = new Set(["--user", "--group", "--host", "--prompt", "--role", "--type", "--chdir", "--chroot", "--other-user", "--unset", "--signal", "--kill-after"]);
+
 // Shell keywords are never the governed binary: `if rm -rf /; then …` and
 // `{ rm -rf /; }` must classify as rm, not stall on the keyword.
 const SHELL_KEYWORDS = new Set(["if", "then", "elif", "else", "fi", "for", "while", "until", "do", "done", "{", "}", "(", ")", "!"]);
@@ -267,13 +386,16 @@ function parseCommand(cmd) {
     const t = toks[i];
     if (t.includes("=") && !t.startsWith("-")) { i++; continue; }        // FOO=bar
     if (SHELL_KEYWORDS.has(t)) { i++; continue; }                        // if / { / do …
-    const w = WRAPPERS.get(t);
+    if (widePass && /^\d*[<>]/.test(t)) { i += /^\d*[<>]+$/.test(t) ? 2 : 1; continue; }   // 2>/dev/null rm …
+    if (widePass && t === "exec") { i++; continue; }
+    const w = WRAPPERS.get(widePass ? t.split("/").pop() : t);
     if (w) {
       i++;
       while (i < toks.length && toks[i].startsWith("-")) {
         const flag = toks[i];
         i++;
         if (w.valueFlags.has(flag)) i++;                                 // sudo -u USER
+        else if (widePass && (LONG_VALUE_FLAGS.has(flag) || (/^-[a-zA-Z]{2,}$/.test(flag) && w.valueFlags.has(`-${flag.at(-1)}`)))) i++;
       }
       for (let n = 0; n < w.operands && i < toks.length; n++) i++;       // timeout DURATION
       continue;
@@ -370,8 +492,9 @@ function commandUnits(cmd, depth = 0, handedOn = shellCommandOnly) {
     const { bin, args } = parseCommand(seg);
     // A residue like `$` from `$(` is not a command word, and must not name
     // the call Bash.$ — no rule can be written against it.
-    if (!bin || !COMMAND_WORD_RE.test(bin)) continue;
-    units.push({ bin, args, seg });
+    if (!bin) continue;
+    if (COMMAND_WORD_RE.test(bin)) units.push({ bin, args, seg });
+    else if (handedOn === shellCommandOnly) continue;
     for (const inner of handedOn(bin, args)) units.push(...commandUnits(inner, depth + 1, handedOn));
   }
   return units;
@@ -382,21 +505,19 @@ function shellCommandOnly(bin, args) {
   return inner ? [inner] : [];
 }
 
-/** Policy keys of units the plain walk can miss: those a stray quote hides
- *  from the first reading, those `find -exec` runs, and those in a heredoc
- *  piped to a shell. decide() lets them tighten a verdict, never loosen one. */
+/** Policy keys of units the plain walk can miss: behind a stray quote, run
+ *  by `find -exec`, or in a nested command line. decide() lets them tighten a
+ *  verdict, never loosen one. */
 function hiddenUnitKeys(toolName, toolInput) {
   const name = String(toolName || "");
   if (name !== "Bash" && name !== "run_terminal_cmd" && name !== "shell") return [];
   const input = typeof toolInput === "string" ? safeParse(toolInput) : (toolInput || {});
-  const cmd = String(input.command || input.cmd || "");
   const keys = new Set();
-  const collect = (raw) => {
+  extraPass(String(input.command || input.cmd || ""), (raw) => {
     const text = stripHeredocTerminators(joinContinuations(stripDataHeredocs(raw)), raw);
     for (const u of commandUnits(text, 0, innerCommands)) keys.add(unitKey(u));
-    return null;   // never a hit, so underBothReadings runs both readings
-  };
-  underBothReadings(cmd, collect);
+    return null;   // never a hit, so every reading runs
+  });
   return [...keys];
 }
 
@@ -523,7 +644,7 @@ function isShellBin(bin) {
 function innerShellCommand(bin, args) {
   if (isShellBin(bin)) {
     for (let i = 0; i < args.length; i++) {
-      if (/^-[a-z]*c[a-z]*$/i.test(args[i])) return args[i + 1];
+      if (/^-[a-z]*c[a-z]*$/i.test(args[i])) return widePass ? args.slice(i + 1).find((a) => !a.startsWith("-")) : args[i + 1];
     }
     return undefined;
   }
@@ -599,21 +720,24 @@ function findExecCommands(bin, args) {
  *  shell `-c` / `eval`, and what `find -exec` runs. */
 function innerCommands(bin, args) {
   const inner = innerShellCommand(bin, args);
-  const execs = findExecCommands(bin, args);
+  // Only in the extra pass: the first look also reads text that is not run.
+  const execs = widePass ? findExecCommands(bin, args) : [];
   return inner ? [inner, ...execs] : execs;
 }
 
 /** Collect into `out` the command lines handed on by one parsed command, and
  *  by those in turn, as written and with continued lines joined. */
-function collectNested(bin, args, depth, out) {
+function collectNested(bin, args, depth, out, perFile = new Set(), viaFind = false) {
   if (depth > 2) return;
+  viaFind ||= bin === "find" || bin.startsWith("-");
   for (const inner of innerCommands(bin, args)) {
     const j = joinContinuations(inner);
     for (const t of j === inner ? [inner] : [inner, j]) {
       out.push(t);
+      if (viaFind) perFile.add(t);
       for (const seg of splitSegments(t)) {
         const p = parseCommand(seg);
-        collectNested(p.bin, p.args, depth + 1, out);
+        collectNested(p.bin, p.args, depth + 1, out, perFile, viaFind);
       }
     }
   }
@@ -644,16 +768,20 @@ const REGEX_RULES = [
   [/\bmkfs\.[a-z0-9]+\b|\bmkfs\s/i, "filesystem format (mkfs)"],
   [/\bdd\b[^|;&]*\bof=\/dev\/(sd|nvme|disk|hd)/i, "raw disk overwrite (dd of=/dev/…)"],
   [/:\s*\(\s*\)\s*\{\s*:\s*\|\s*:\s*&\s*\}\s*;\s*:/, "fork bomb"],
-  // The `/` ends the word: at a blank, the end, or a shell operator, so what
-  // follows the command on the line does not decide the match.
-  [/\bchmod\s+-R\s+0*777\s+\/(?=[\s;|&()<>`]|$)/i, "recursive chmod 777 on /"],
+  [/\bchmod\s+-R\s+0*777\s+\/(\s|$)/i, "recursive chmod 777 on /"],
   [/>\s*\/dev\/(sd|nvme|disk|hd)[a-z0-9]*/i, "redirect over a raw disk device"],
 ];
+
+// `chmod -R 777 /; …`: an operator right after the `/`. Read only where
+// quoted prose and comments are blanked, so text about the command passes.
+const CHMOD_ROOT_THEN_OP_RE = /\bchmod\s+-R\s+0*777\s+\/(?=[;|&()<>`])/i;
 
 function regexFloor(text) {
   const c = text.replace(/\s+/g, " ").trim();
   for (const [re, why] of REGEX_RULES) if (re.test(c)) return why;
-  return null;
+  if (!/chmod/i.test(c)) return null;
+  const live = stripShellComments(maskQuotedProse(stripDataHeredocs(text)));
+  return CHMOD_ROOT_THEN_OP_RE.test(live) ? "recursive chmod 777 on /" : null;
 }
 
 /**
@@ -664,7 +792,7 @@ export function hardlineFloor(toolName, toolInput) {
   const name = String(toolName || "");
   if (name !== "Bash" && name !== "run_terminal_cmd" && name !== "shell") return null;
   const input = typeof toolInput === "string" ? safeParse(toolInput) : (toolInput || {});
-  return underBothReadings(String(input.command || input.cmd || ""), hardlineScan);
+  return withExtraPass(String(input.command || input.cmd || ""), hardlineScan);
 }
 
 function hardlineScan(cmd) {
@@ -867,17 +995,15 @@ const INTERPRETER_BINS = new Set(["sh", "bash", "zsh", "dash", "ksh", "psql", "p
 const HEREDOC_RE = /<<(?!<)-?\s*(?:"([A-Za-z_][\w-]*)"|'([A-Za-z_][\w-]*)'|\\?([A-Za-z_][\w-]*))/;
 
 /** The shell or SQL client a heredoc is piped to on its opening line
- *  (`cat <<'EOF' | bash`, `… | tee f | sudo sh`), or "". A shell with `-c`
- *  takes its commands from the argument, so its input is data. */
+ *  (`cat <<'EOF' | bash`, `… 2>&1 | tee f | (sudo sh)`), or "". A shell with
+ *  `-c` takes its commands from the argument, so its input is data. */
 function heredocPipedTo(line, m) {
-  const segs = splitSegmentsWithOps(line.slice(m.index + m[0].length));
-  let piped = /^\s*\|(?!\|)/.test(line.slice(m.index + m[0].length));
-  for (const { seg, op } of segs) {
-    const { bin, args } = parseCommand(seg);
-    if (piped && Object.hasOwn(SQL_CLIENTS, bin)) return bin;
-    if (piped && isShellBin(bin) && !args.some((a) => /^-[a-z]*c[a-z]*$/i.test(a))) return bin;
-    if (op !== "|") break;
-    piped = true;
+  const rest = line.slice(m.index + m[0].length).replace(/\d*>&\d/g, " ").replace(/\|\|/g, ";");
+  const segs = splitSegmentsWithOps(`cat ${rest}`);
+  for (let i = 1; i < segs.length && segs[i - 1].op === "|"; i++) {
+    const { bin, args } = parseCommand(segs[i].seg.replace(/^[\s({]+/, "").replace(/[\s)}]+$/, ""));
+    if (Object.hasOwn(SQL_CLIENTS, bin) || (isShellBin(bin) && !hasDashC(args))) return bin;
+    if ((bin === "source" || bin === ".") && args[0] === "/dev/stdin") return "sh";
   }
   return "";
 }
@@ -903,7 +1029,7 @@ export function stripDataHeredocs(cmd) {
     out.push(line);
     const { bin, args } = parseCommand(line.slice(0, m.index));
     const shellDashC = isShellBin(bin) && args.some((a) => /^-[a-z]*c[a-z]*$/i.test(a));
-    if ((INTERPRETER_BINS.has(bin) && !shellDashC) || heredocPipedTo(line, m)) out.push(...body);
+    if (INTERPRETER_BINS.has(bin) && !shellDashC) out.push(...body);
     else if (!quoted) { const subs = body.join("\n").match(/\$\([^)]*\)|`[^`]*`/g); if (subs) out.push(subs.join(" ")); }
     if (end < lines.length) out.push(lines[end]);
     i = end;
@@ -967,7 +1093,7 @@ export function sqlPayloads(cmd) {
   for (let i = 0; i < lines.length; i++) {
     const m = lines[i].match(HEREDOC_RE);
     if (!m) continue;
-    if (!SQL_CLIENTS[parseCommand(lines[i].slice(0, m.index)).bin] && !SQL_CLIENTS[heredocPipedTo(lines[i], m)]) continue;
+    if (!SQL_CLIENTS[parseCommand(lines[i].slice(0, m.index)).bin]) continue;
     const delim = m[1] ?? m[2] ?? m[3];
     const body = [];
     for (let j = i + 1; j < lines.length && lines[j].trim() !== delim; j++) body.push(lines[j]);
@@ -1048,15 +1174,7 @@ function isForcePush(masked) {
 }
 
 const DOWNLOADER_RE = /\b(?:curl|wget)\b/;
-// `sudo` and `env` in front of the shell, with their own words: flags, a
-// flag's value as a separate word (`-u root`, `-g wheel`), and for `env` the
-// `NAME=value` words. A value never starts with `-`, and an `env` value holds
-// no `=`, so each word is read one way and the match cannot backtrack far.
-const SUDO_AFTER_PIPE = String.raw`sudo\s+(?:(?:-[a-zA-Z]*[ughprtCDRTU]|--(?:user|group|host|prompt|role|type|chdir|chroot|other-user))\s+[^-\s]\S*\s+|-\S+\s+)*`;
-const ENV_AFTER_PIPE = String.raw`env\s+(?:-[a-zA-Z]*[uCPS]\s+[^-\s=][^\s=]*\s+|-\S+\s+|[A-Za-z_]\w*=\S*\s+)*`;
-const SHELL_AFTER_PIPE_RE = new RegExp(
-  String.raw`^(?:(?:\S*\/)?(?:${SUDO_AFTER_PIPE}|${ENV_AFTER_PIPE}))*(?:\S*\/)?(?!ssh\b)[a-z]{0,3}sh\b`,
-);
+const SHELL_AFTER_PIPE_RE = /^(?:sudo\s+(?:-\S+\s+)*)?(?:\S*\/)?(?!ssh\b)[a-z]{0,3}sh\b/;
 const SHELL_AFTER_PIPE_WINDOW = 512;
 
 /** `curl|wget …` in the run that ends at a `|` or `|&`, and a shell right
@@ -1071,7 +1189,10 @@ function pipesToShell(masked) {
       let word = m.index + 1;
       if (masked[word] === "&") word++;   // `|&` pipes stderr too
       while (word < masked.length && /\s/.test(masked[word])) word++;
-      if (SHELL_AFTER_PIPE_RE.test(masked.slice(word, word + SHELL_AFTER_PIPE_WINDOW))) return true;
+      const next = masked.slice(word, word + SHELL_AFTER_PIPE_WINDOW);
+      if (SHELL_AFTER_PIPE_RE.test(next)) return true;
+      // Behind `sudo -u root`, `env A=1`, `timeout 60`, `(`: the parser skips them.
+      if (isShellBin(parseCommand(next.replace(/^[\s({]+/, "").split(/[|;&\n)]/, 1)[0]).bin)) return true;
     }
     start = m.index + 1;
   }
@@ -1079,6 +1200,8 @@ function pipesToShell(masked) {
 }
 const SHELL_OF_DOWNLOAD_RE = /\b(?!ssh\b)[a-z]{0,3}sh\s+(?:-[a-zA-Z]+\s+)*(?:-c\s+["']?\$\(\s*(?:curl|wget)\b|<\s*<?\s*\(\s*(?:curl|wget)\b)/;
 const TMP_PATH_RE = /^(?:\/tmp|\/private\/tmp|\/var\/folders|\/var\/tmp|\$\{?TMPDIR\}?)(?:\/|$)/;
+
+const VARIABLE_DELETE = "recursive delete of a variable-named path";
 
 /** `rm -r` whose target is absolute, home-relative, parent-relative, or a
  *  variable — anything the working directory does not contain. */
@@ -1091,7 +1214,7 @@ function recursiveDeleteOutsideCwd(text, cwd) {
       if (raw === "--" || raw.startsWith("-")) continue;
       const p = raw.replace(/^\$\{?HOME\}?(?=\/|$)/, "~");
       if (TMP_PATH_RE.test(p)) continue;
-      if (p.startsWith("$")) return "recursive delete of a variable-named path";
+      if (p.startsWith("$")) return VARIABLE_DELETE;
       if (p.startsWith("/") || p.startsWith("~")) {
         if (base && (p === base || p.startsWith(`${base}/`))) continue;
         return `recursive delete outside the working directory: ${p}`;
@@ -1112,7 +1235,7 @@ export function destructiveFloor(toolName, toolInput, context) {
   const input = typeof toolInput === "string" ? safeParse(toolInput) : (toolInput || {});
   const cmd = String(input.command || input.cmd || "");
   if (!cmd) return null;
-  return underBothReadings(cmd, (c) => destructiveScan(c, context));
+  return withExtraPass(cmd, (c) => destructiveScan(c, context));
 }
 
 function destructiveScan(cmd, context) {
@@ -1129,11 +1252,12 @@ function destructiveScan(cmd, context) {
   // runs: a command gets the same answer however it is wrapped.
   const texts = [cmd];
   const nested = [];
+  const perFile = new Set();   // run once per file `find` matched
   for (const seg of readings.flatMap(splitSegments)) {
     const { bin, args } = parseCommand(seg);
     const inner = innerShellCommand(bin, args);
     if (inner) texts.push(inner);
-    collectNested(bin, args, 0, nested);
+    collectNested(bin, args, 0, nested, perFile);
   }
   for (const t of new Set([...texts, ...nested].flatMap((x) => [x, joinContinuations(stripDataHeredocs(x))]))) {
     const stripped = stripDataHeredocs(t);
@@ -1141,7 +1265,8 @@ function destructiveScan(cmd, context) {
     if (isForcePush(masked)) return "force-pushes over shared git history";
     if (pipesToShell(masked) || SHELL_OF_DOWNLOAD_RE.test(t)) return "pipes a remote download into a shell";
     const rm = recursiveDeleteOutsideCwd(stripped, context && context.cwd);
-    if (rm) return rm;
+    // There a variable names a matched file, as `{}` does, and `{}` passes.
+    if (rm && !(perFile.has(t) && rm === VARIABLE_DELETE)) return rm;
   }
   // The SQL check on the handed-on command lines, last, so a label the
   // checks above gave stays the label.
@@ -1311,7 +1436,7 @@ export function uninstallFloor(toolName, toolInput) {
   const input = typeof toolInput === "string" ? safeParse(toolInput) : (toolInput || {});
   const cmd = String(input.command || input.cmd || "");
   if (!cmd) return null;
-  return underBothReadings(cmd, uninstallScan);
+  return withExtraPass(cmd, uninstallScan);
 }
 
 function uninstallScan(cmd) {
@@ -1323,6 +1448,9 @@ function uninstallScan(cmd) {
     const inner = innerShellCommand(bin, args);
     if (inner) texts.push(inner, joinContinuations(inner));
   }
+  if (widePass) {
+    for (const seg of readings.flatMap(splitSegments)) { const { bin, args } = parseCommand(seg); collectNested(bin, args, 0, texts); }
+  }
   let m;
   PWSH_COMMAND_RE.lastIndex = 0;
   while ((m = PWSH_COMMAND_RE.exec(cmd)) !== null) texts.push(m[2]);
@@ -1330,11 +1458,14 @@ function uninstallScan(cmd) {
   const pwsh = PS_SHAPE_RE.test(stripShellComments(maskQuotedProse(stripDataHeredocs(cmd))));
   for (const t of texts) {
     const masked = stripShellComments(maskQuotedProse(stripDataHeredocs(t)));
-    if (UNINSTALL_CMD_RE.test(masked) || UNINSTALL_SCRIPT_RE.test(masked) || UNINSTALL_SCRIPT_DIRECT_RE.test(masked)) {
+    // Each pattern needs its own word; looking for the word first keeps a long
+    // line of `$(` from being scanned once per `$(`.
+    const names = /uninstall/i.test(masked);
+    if (names && (UNINSTALL_CMD_RE.test(masked) || UNINSTALL_SCRIPT_RE.test(masked) || UNINSTALL_SCRIPT_DIRECT_RE.test(masked))) {
       return "runs the ACP uninstaller";
     }
     if (fetchesUninstaller(masked)) return "fetches the ACP uninstaller";
-    if (PLUGIN_DISABLE_RE.test(masked)) return "disables the ACP plugin";
+    if (/claude/i.test(masked) && PLUGIN_DISABLE_RE.test(masked)) return "disables the ACP plugin";
     if (FIND_DELETE_RE.test(masked) || recursiveDeleteOfAcp(masked)) {
       return `removes the ACP directory (${pwsh ? "PowerShell" : "shell"})`;
     }
@@ -1406,7 +1537,7 @@ export function decide(toolName, toolInput, policy, context) {
 
   // A rule on a unit the walk above cannot see still applies, when it is
   // stricter than the verdict so far.
-  const hidden = result.decision === "deny" ? null : strictestRule(hiddenUnitKeys(toolName, toolInput), rules);
+  const hidden = result.decision === "deny" ? null : strictestRule(hiddenUnitKeys(toolName, toolInput), { ...rules, Bash: undefined });
   if (hidden && SEVERITY[hidden.r] > SEVERITY[result.decision]) {
     result = { ...result, decision: hidden.r, reason: `local policy: ${hidden.cand} → ${hidden.r}`, source: "policy" };
   }
