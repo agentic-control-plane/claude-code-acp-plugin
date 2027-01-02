@@ -47,29 +47,37 @@ function withExtraPass(cmd, scan) {
 function extraPass(cmd, scan) {
   widePass = true;
   try {
-    for (const text of new Set(nestedTexts(cmd))) {
-      const hit = underBothReadings(text.replace(/\d*>&\d/g, " "), scan);
+    for (const text of nestedTexts(cmd)) {
+      const hit = underBothReadings(text.replace(DUP_REDIRECT_RE, " "), scan);
       if (hit) return hit;
     }
   } catch { /* an addition: if it throws, the first result stands */ } finally { widePass = false; }
   return null;
 }
 
-const MAX_NESTED_TEXTS = 64;
+// `2>&1`. A digit run is tried once, from its first digit.
+const DUP_REDIRECT_RE = /(?<!\d)\d*>&\d/g;
+const MAX_NESTED_TEXTS = 512;
 
 /** `cmd` without its heredoc bodies, so that text written to a file or fed to
  *  a script is not read and a quote in a body cannot pair with one after it,
  *  then each command line inside it that a shell will run. */
 function nestedTexts(cmd) {
-  const out = [];
+  const out = new Set();
   const visit = (text, depth) => {
-    if (depth > 3 || out.length >= MAX_NESTED_TEXTS) return;
+    if (depth > 3 || out.size >= MAX_NESTED_TEXTS) return;
     const { bare, bodies } = splitHeredocs(text);
-    if (depth === 0 || bare !== text) out.push(bare);
+    if (depth === 0 || bare !== text) out.add(bare);
     for (const t of [...bodies, ...substitutions(bare), ...literalsToShell(bare)]) {
-      if (out.length >= MAX_NESTED_TEXTS) return;
-      out.push(t);
+      if (out.size >= MAX_NESTED_TEXTS) return;
+      if (out.has(t)) continue;
+      out.add(t);
       visit(t, depth + 1);
+    }
+    // The scans read a `-c` string themselves; look only for what is in it.
+    for (const seg of splitSegments(bare)) {
+      const { bin, args } = parseCommand(seg);
+      for (const t of innerCommands(bin, args)) visit(t, depth + 1);
     }
   };
   visit(String(cmd), 0);
@@ -84,13 +92,14 @@ function splitHeredocs(text) {
   const bodies = [];
   for (let i = 0; i < lines.length; i++) {
     bare.push(lines[i]);
-    const m = lines[i].match(HEREDOC_RE);
+    const m = lines[i].includes("<<<") ? lines[i].replace(/<<</g, "\0\0\0").match(HEREDOC_RE) : lines[i].match(HEREDOC_RE);
     if (!m) continue;
     const delim = m[1] ?? m[2] ?? m[3];
     let end = i + 1;
     while (end < lines.length && lines[end].trim() !== delim) end++;
-    const { bin, args } = parseCommand(lines[i].slice(0, m.index));
-    const direct = isShellBin(bin) && !hasDashC(args);
+    // `cd x && bash <<EOF`: the reader is the last command before `<<`.
+    const { bin, args } = parseCommand(splitSegments(lines[i].slice(0, m.index)).at(-1) ?? "");
+    const direct = isShellBin(bin) && runsStdin(args);
     // `cat <<EOF |` carries on after the terminator.
     const opening = /\|\s*$/.test(lines[i]) ? `${lines[i]} ${lines[end + 1] ?? ""}` : lines[i];
     const body = lines.slice(i + 1, end).join("\n");
@@ -98,55 +107,117 @@ function splitHeredocs(text) {
     if (isShellBin(reader)) bodies.push(body);
     // As `psql <<'ACP_SQL'`, which the SQL check already reads.
     else if (reader) bodies.push(`${reader} <<'ACP_SQL'\n${body}\nACP_SQL`);
+    if (end < lines.length) bare.push(lines[end]);   // keep the terminator, or what follows reads as body
     i = end;
   }
   return { bare: bare.join("\n"), bodies };
 }
 
-/** What `$(…)` and backticks run where the segment splitter does not look:
- *  both inside double quotes, and backticks outside quotes. */
+/** What `$(…)` runs inside double quotes, and what backticks run anywhere
+ *  but in single quotes and comments; the segment splitter sees neither. Only
+ *  the outermost ones: the caller looks inside each. Quoting starts afresh
+ *  inside `$(`, so `"$(rm -rf "$HOME")"` is one string. One pass, linear: a
+ *  quote or backtick that never closes is plain text, and none is sought
+ *  again. */
 function substitutions(text) {
   if (!text.includes("`") && !text.includes("$(")) return [];
   const out = [];
-  const ticks = (t) => { for (const m of t.matchAll(/(?<!\\)`((?:[^`\\]|\\[\s\S])*)`/g)) out.push(m[1]); };
-  let from = 0;
-  for (const [start, end, kind] of quoteSpans(text)) {
-    if (kind !== "\\") { ticks(text.slice(from, start)); from = end + 1; }
-    if (kind !== '"') continue;
-    const inner = text.slice(start + 1, end);
-    ticks(inner);
-    for (let i = inner.indexOf("$("); i >= 0; i = inner.indexOf("$(", i + 2)) {
-      if (inner[i - 1] === "\\" || inner[i + 2] === "(") continue;
-      let depth = 1;
-      let j = i + 2;
-      for (; j < inner.length && depth; j++) depth += inner[j] === "(" ? 1 : inner[j] === ")" ? -1 : 0;
-      out.push(inner.slice(i + 2, depth ? j : j - 1));
-      if (depth) break;   // never closes: the rest is read once
-      i = j - 2;
+  const open = [];        // '"', "$" for `$(`, "(" for a plain parenthesis
+  let from = -1;          // start of the outermost quoted `$(`, or -1
+  let fromDepth = 0;
+  const closes = { "'": true, "`": true };
+  const find = (q, i, escapes) => {
+    if (!closes[q]) return -1;
+    for (; i < text.length; i++) {
+      if (escapes && text[i] === "\\") i++;
+      else if (text[i] === q) return i;
+    }
+    closes[q] = false;
+    return -1;
+  };
+  for (let i = 0; i < text.length; i++) {
+    const ch = text[i];
+    const quoted = open.at(-1) === '"';
+    if (ch === "\\") { i++; continue; }
+    if (ch === "`") {
+      const end = find("`", i + 1, true);
+      if (end < 0) continue;
+      if (from < 0) out.push(text.slice(i + 1, end).replace(/\\([`$\\])/g, "$1"));
+      i = end;
+    } else if (ch === '"') {
+      if (quoted) open.pop(); else open.push('"');
+    } else if (ch === "$" && text[i + 1] === "(") {
+      if (quoted && from < 0) { from = i + 2; fromDepth = open.length; }
+      open.push("$");
+      i++;
+    } else if (quoted) {
+      continue;
+    } else if (ch === "'") {
+      const end = find("'", i + 1, text[i - 1] === "$");
+      if (end >= 0) i = end;
+    } else if (ch === "#" && (i === 0 || /[\s;|&(]/.test(text[i - 1]))) {
+      const nl = text.indexOf("\n", i);
+      i = nl < 0 ? text.length : nl;
+    } else if (ch === "(") {
+      open.push("(");
+    } else if (ch === ")" && open.length) {
+      open.pop();
+      if (from >= 0 && open.length === fromDepth) { out.push(text.slice(from, i)); from = -1; }
     }
   }
-  ticks(text.slice(from));
+  if (from >= 0) out.push(text.slice(from));
   return out.filter((t) => t.trim());
 }
 
-/** `echo '…' | bash` and `bash <<< '…'`: the literal is a command line. */
+/** `echo '…' | bash` (also through `tee`, or in `( … )`) and
+ *  `bash <<< '…'`: the literal is a command line. */
 function literalsToShell(text) {
   const out = [];
-  const segs = splitSegmentsWithOps(text.replace(/\|\|/g, ";"));
+  const plain = text.replace(DUP_REDIRECT_RE, " ").replace(/\|\|/g, ";").replace(/<<</g, " <<< ");
+  const segs = splitSegmentsWithOps(plain);
+  const parse = (seg) => {
+    const t = seg.replace(/^[\s({]+/, "");
+    return parseCommand(t !== seg && t.endsWith(")") ? t.slice(0, -1) : t);
+  };
   for (let i = 0; i < segs.length; i++) {
-    const { bin, args } = parseCommand(segs[i].seg);
-    if (!isShellBin(bin) || hasDashC(args)) continue;
-    const here = args.findIndex((a) => a.startsWith("<<<"));
-    if (here >= 0) out.push(args[here].slice(3) || args[here + 1] || "");
-    if (i && segs[i - 1].op === "|") {
-      const p = parseCommand(segs[i - 1].seg);
-      if (p.bin === "echo" || p.bin === "printf") out.push(p.args.filter((a) => !/^-[a-zA-Z]+$/.test(a)).join(" ").replace(/\\n/g, "\n"));
+    const { bin, args } = parse(segs[i].seg);
+    if (!runsItsInput(bin, args)) continue;
+    const here = args.indexOf("<<<");
+    if (here >= 0) { out.push(args[here + 1] || ""); continue; }
+    let j = i - 1;
+    while (j >= 0 && segs[j].op === "|" && parse(segs[j].seg).bin === "tee") j--;
+    if (j < 0 || segs[j].op !== "|") continue;
+    const p = parse(segs[j].seg);
+    const words = p.args.filter((a) => !/^-[a-zA-Z]+$/.test(a));
+    if (p.bin === "echo") out.push(words.join(" ").replace(/\\n/g, "\n"));
+    if (p.bin === "printf" && words.length) {
+      const [format, ...values] = words;
+      const first = format.replace(/%[sb]/g, () => values.shift() ?? "");
+      out.push([first, ...values].join("\n").replace(/\\n/g, "\n"));
     }
   }
   return out.filter((t) => t.trim());
 }
 
-const hasDashC = (args) => args.some((a) => /^-[a-z]*c[a-z]*$/i.test(a));
+/** A shell reading its standard input, or `source /dev/stdin`. */
+function runsItsInput(bin, args) {
+  if (bin === "source" || bin === ".") return args[0] === "/dev/stdin";
+  return isShellBin(bin) && runsStdin(args);
+}
+
+/** Does a shell with these arguments run its standard input? Not with `-c`,
+ *  and not when a script file is named, unless `-s` says so. */
+function runsStdin(args) {
+  for (let i = 0; i < args.length; i++) {
+    const a = args[i];
+    if (/^\d*[<>]/.test(a)) { if (/^\d*[<>]+$/.test(a)) i++; continue; }
+    if (a === "/dev/stdin" || /^-[a-zA-Z]*s[a-zA-Z]*$/.test(a)) return true;
+    if (/^-[a-z]*[cn][a-z]*$/i.test(a)) return false;   // -n only checks syntax
+    if (/^[-+][oO]$/.test(a) || a === "--rcfile" || a === "--init-file") { i++; continue; }
+    if (!/^[-+]/.test(a)) return false;
+  }
+  return true;
+}
 
 // Characters after which a `#` starts a comment: blanks and shell operators.
 // `)` is judged separately, by what opened it.
@@ -387,7 +458,7 @@ function parseCommand(cmd) {
     if (t.includes("=") && !t.startsWith("-")) { i++; continue; }        // FOO=bar
     if (SHELL_KEYWORDS.has(t)) { i++; continue; }                        // if / { / do …
     if (widePass && /^\d*[<>]/.test(t)) { i += /^\d*[<>]+$/.test(t) ? 2 : 1; continue; }   // 2>/dev/null rm …
-    if (widePass && t === "exec") { i++; continue; }
+    if (widePass && (t === "exec" || t === "coproc")) { i += toks[i + 1] === "-a" ? 3 : 1; continue; }
     const w = WRAPPERS.get(widePass ? t.split("/").pop() : t);
     if (w) {
       i++;
@@ -400,7 +471,7 @@ function parseCommand(cmd) {
       for (let n = 0; n < w.operands && i < toks.length; n++) i++;       // timeout DURATION
       continue;
     }
-    return { bin: t.split("/").pop(), args: toks.slice(i + 1) };
+    return { bin: (widePass ? t.replace(/^\\/, "") : t).split("/").pop(), args: toks.slice(i + 1) };
   }
   return { bin: "", args: [] };
 }
@@ -998,11 +1069,11 @@ const HEREDOC_RE = /<<(?!<)-?\s*(?:"([A-Za-z_][\w-]*)"|'([A-Za-z_][\w-]*)'|\\?([
  *  (`cat <<'EOF' | bash`, `… 2>&1 | tee f | (sudo sh)`), or "". A shell with
  *  `-c` takes its commands from the argument, so its input is data. */
 function heredocPipedTo(line, m) {
-  const rest = line.slice(m.index + m[0].length).replace(/\d*>&\d/g, " ").replace(/\|\|/g, ";");
+  const rest = line.slice(m.index + m[0].length).replace(DUP_REDIRECT_RE, " ").replace(/\|\|/g, ";");
   const segs = splitSegmentsWithOps(`cat ${rest}`);
   for (let i = 1; i < segs.length && segs[i - 1].op === "|"; i++) {
-    const { bin, args } = parseCommand(segs[i].seg.replace(/^[\s({]+/, "").replace(/[\s)}]+$/, ""));
-    if (Object.hasOwn(SQL_CLIENTS, bin) || (isShellBin(bin) && !hasDashC(args))) return bin;
+    const { bin, args } = parseCommand(segs[i].seg.replace(/^[\s({]+/, "").split(/[)}]/, 1)[0]);
+    if (Object.hasOwn(SQL_CLIENTS, bin) || (isShellBin(bin) && runsStdin(args))) return bin;
     if ((bin === "source" || bin === ".") && args[0] === "/dev/stdin") return "sh";
   }
   return "";
@@ -1192,7 +1263,8 @@ function pipesToShell(masked) {
       const next = masked.slice(word, word + SHELL_AFTER_PIPE_WINDOW);
       if (SHELL_AFTER_PIPE_RE.test(next)) return true;
       // Behind `sudo -u root`, `env A=1`, `timeout 60`, `(`: the parser skips them.
-      if (isShellBin(parseCommand(next.replace(/^[\s({]+/, "").split(/[|;&\n)]/, 1)[0]).bin)) return true;
+      // Behind `xargs` the download is arguments, not the script.
+      if (!/\bxargs\b/.test(next) && isShellBin(parseCommand(next.replace(/^[\s({]+/, "").split(/[|;&\n)]/, 1)[0]).bin)) return true;
     }
     start = m.index + 1;
   }
@@ -1201,11 +1273,27 @@ function pipesToShell(masked) {
 const SHELL_OF_DOWNLOAD_RE = /\b(?!ssh\b)[a-z]{0,3}sh\s+(?:-[a-zA-Z]+\s+)*(?:-c\s+["']?\$\(\s*(?:curl|wget)\b|<\s*<?\s*\(\s*(?:curl|wget)\b)/;
 const TMP_PATH_RE = /^(?:\/tmp|\/private\/tmp|\/var\/folders|\/var\/tmp|\$\{?TMPDIR\}?)(?:\/|$)/;
 
+/** In a script `find -exec` runs: does every variable a recursive delete
+ *  names come from the arguments (`$1`, `$@`) or a loop over them? */
+function deletesMatchedFiles(text) {
+  const bound = new Set();
+  for (const m of text.matchAll(/\bfor\s+([A-Za-z_]\w*)(?=\s*(?:;|\n|do\b|in\s+"?\$@))/g)) bound.add(m[1]);
+  for (const seg of splitSegments(text)) {
+    const { bin, args } = parseCommand(seg);
+    if (bin !== "rm") continue;
+    for (const a of args) {
+      const m = a.match(/^\$\{?(\d+|[@*]|[A-Za-z_]\w*)/);
+      if (a.startsWith("$") && !(m && (!/^[A-Za-z_]/.test(m[1]) || bound.has(m[1])))) return false;
+    }
+  }
+  return true;
+}
+
 const VARIABLE_DELETE = "recursive delete of a variable-named path";
 
 /** `rm -r` whose target is absolute, home-relative, parent-relative, or a
  *  variable — anything the working directory does not contain. */
-function recursiveDeleteOutsideCwd(text, cwd) {
+function recursiveDeleteOutsideCwd(text, cwd, skipVariables = false) {
   const base = cwd ? String(cwd).replace(/\/+$/, "") : null;
   for (const seg of splitSegments(text)) {
     const { bin, args } = parseCommand(seg);
@@ -1214,7 +1302,7 @@ function recursiveDeleteOutsideCwd(text, cwd) {
       if (raw === "--" || raw.startsWith("-")) continue;
       const p = raw.replace(/^\$\{?HOME\}?(?=\/|$)/, "~");
       if (TMP_PATH_RE.test(p)) continue;
-      if (p.startsWith("$")) return VARIABLE_DELETE;
+      if (p.startsWith("$")) { if (skipVariables) continue; return VARIABLE_DELETE; }
       if (p.startsWith("/") || p.startsWith("~")) {
         if (base && (p === base || p.startsWith(`${base}/`))) continue;
         return `recursive delete outside the working directory: ${p}`;
@@ -1264,9 +1352,9 @@ function destructiveScan(cmd, context) {
     const masked = maskQuotedProse(stripped);
     if (isForcePush(masked)) return "force-pushes over shared git history";
     if (pipesToShell(masked) || SHELL_OF_DOWNLOAD_RE.test(t)) return "pipes a remote download into a shell";
-    const rm = recursiveDeleteOutsideCwd(stripped, context && context.cwd);
-    // There a variable names a matched file, as `{}` does, and `{}` passes.
-    if (rm && !(perFile.has(t) && rm === VARIABLE_DELETE)) return rm;
+    const rm = recursiveDeleteOutsideCwd(stripped, context && context.cwd, perFile.has(t) && deletesMatchedFiles(stripped));
+    // `$1` or a loop variable there is a matched file, as `{}` is, and `{}` passes.
+    if (rm) return rm;
   }
   // The SQL check on the handed-on command lines, last, so a label the
   // checks above gave stays the label.

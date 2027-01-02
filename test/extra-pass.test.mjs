@@ -21,6 +21,9 @@ test("a rule reaches every -exec of a find, and nested command lines", () => {
     "find . -exec echo {} \\; -exec gcloud projects delete x \\;",
     "find . \\( -name a \\) -exec sh -c 'gcloud projects delete x' \\;",
     "echo \"$(gcloud projects delete x)\"",
+    "cat > a <<'EOF'\nx\nEOF\n# don't\ngcloud projects delete x",
+    "cat > a <<'EOF'\nx\nEOF\nfind . -name a -exec gcloud projects delete x \\;",
+    "bash -c 'echo \"$(gcloud projects delete x)\"'",
     "cat <<'EOF' 2>&1 | bash\n# don't\ngcloud projects delete x\nEOF",
   ]) assert.equal(decide("Bash", { command }, { default: "allow", rules }, {}).decision, "deny", command);
 });
@@ -41,6 +44,12 @@ test("repeated wrapper words, substitutions and heredocs stay fast", () => {
     "echo " + "`".repeat(60001),
     "cat <<'EOF' | bash\necho hi\nEOF\n".repeat(3000),
     "echo hi | bash; ".repeat(8000),
+    'echo "' + '$("'.repeat(20000) + '")'.repeat(20000) + '"',
+    "echo " + "'`".repeat(50000),
+    Array.from({ length: 5000 }, (_, i) => `echo "$(date +${i})"`).join("; "),
+    "psql <<A\nselect 1;\nA\n".repeat(10000),
+    "echo " + "1".repeat(200000),
+    "cat <<'EOF' | " + ")".repeat(50000) + "x\nEOF",
   ];
   for (const command of shapes) {
     let best = Infinity;

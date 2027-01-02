@@ -32,7 +32,7 @@ for (const command of HIDDEN) {
 test("a hidden allow rule does not loosen an ask or deny default", () => {
   for (const def of ["ask", "deny"]) {
     for (const command of HIDDEN) {
-      assert.notEqual(verdict(command, { "Bash.gcloud": "allow" }, def).decision, "allow", command);
+      assert.equal(verdict(command, { "Bash.gcloud": "allow" }, def).decision, def, command);
     }
   }
 });
